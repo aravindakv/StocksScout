@@ -900,7 +900,7 @@ Expected: `41 passed`. These tests expect all 13 strategies.
 ## Test one strategy alone
 
 ```bash
-.venv/bin/python -m scout_sdk.check plugins/strategies/below_200dma_and_ath.py
+	.venv/bin/python -m scout_sdk.check plugins/strategies/below_200dma_and_ath.py
 ```
 
 ## Try it by hand

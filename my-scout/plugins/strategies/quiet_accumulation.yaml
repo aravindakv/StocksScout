@@ -1,0 +1,11 @@
+# A strategy without code. The file name is its id.
+name: Quiet accumulation
+idea: Stocks in a long-term uptrend whose volume picks up while the price barely moves.
+risk: Rising volume can also mean that large holders are selling.
+keywords: [accumulation, quiet]
+rules:
+  - { field: close, op: ">", other: sma200 }
+  - { field: vol_ratio_20d, op: ">=", value: 1.2 }
+  - { field: change_pct, op: between, low: -1, high: 1 }
+rank_by: vol_ratio_20d
+descending: true
