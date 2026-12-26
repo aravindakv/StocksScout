@@ -984,9 +984,9 @@ You see `{"status":"ok"}` and a counter that grows with every call. Stop it with
 
 ## If it fails
 
-| You see | Do this |
-|---|---|
-| `internal_token … Field required` | `tests/conftest.py` is missing |
+| You see                                          | Do this                                                     |
+| ------------------------------------------------ | ----------------------------------------------------------- |
+| `internal_token … Field required`                | `tests/conftest.py` is missing                              |
 | `async def functions are not natively supported` | `pyproject.toml` lacks the part `[tool.pytest.ini_options]` |
 
 ## Done
