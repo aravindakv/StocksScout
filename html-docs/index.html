@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stock Scout documents</title>
+<meta name="claude:search" content="Start page for the Stock Scout architecture, strategy and design documents.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#07130d);--ink:light-dark(#0b0b10,#e9f5ee);--soft:light-dark(#4a5650,#a5b8ad);--mist:light-dark(#eafaf2,#0e2318);--line:light-dark(#cfdcd5,#274032);--green:light-dark(#00a862,#0b7a4b);--acc:light-dark(#00713f,#5fe0a4);--fill:light-dark(#fff,#0a1a12);--hot:light-dark(#c9f2dc,#124a30)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:500;line-height:1.12;margin:0;text-wrap:balance}
+h1{font-size:clamp(34px,5vw,52px)}h2{font-size:clamp(26px,3.4vw,36px);margin-bottom:14px}h3{font-size:20px;margin:34px 0 8px}
+p,li{max-width:68ch}p{margin:0 0 14px}a{color:var(--acc)}
+section,header{padding:clamp(34px,5vw,64px) max(5vw,16px)}section>*,header>*{max-width:1160px;margin-inline:auto}section>p,section>ul,section>ol:not(.flow){max-width:74ch;margin-inline:max(0px,calc((100% - 1160px)/2))}
+section+section{border-top:1px solid var(--line)}.lead{font-size:19px;line-height:1.5}.plain{color:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:16px auto 8px;font-size:15px}th,td{text-align:left;vertical-align:top;padding:10px 16px 10px 0;border-bottom:1px solid var(--line)}th{font-weight:600;color:var(--soft);font-size:14px}td:first-child{font-weight:600}
+pre,.scroll{overflow-x:auto}code{font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}pre{background:var(--mist);padding:16px;margin:12px auto}pre code{overflow-wrap:normal}
+figure{margin:22px auto}figcaption{color:var(--soft);font-size:14.5px;margin-top:10px;max-width:75ch}
+svg{display:block;width:100%;min-width:860px;height:auto;color:var(--ink)}svg text{font-family:Inter,system-ui,sans-serif;fill:var(--ink)}.t{font-size:14px;font-weight:600}.s,.l{font-size:12.5px}.zt{font-size:13px;font-weight:600}
+.bx{fill:var(--fill);stroke:var(--ink);stroke-width:1.3}.bx.ac{fill:var(--hot);stroke:var(--acc)}.zone{fill:var(--mist)}.ar{fill:none;stroke:currentColor;stroke-width:1.4}.ar.ac{stroke:var(--acc);stroke-width:2.2}.ln,.life{stroke:var(--line);stroke-width:1.4}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+@media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;color:var(--soft);font-weight:400}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<style>.top{padding-bottom:26px}.top .lead{max-width:60ch;margin-inline:max(0px,calc((100% - 1160px)/2));margin-top:16px}.back{font-size:15px;margin-bottom:18px}</style><header class="top"><h1>Stock Scout documents</h1><p class="lead">Open these pages in a browser. They work without the rest of the project.</p></header>
+<section><table class="stack"><thead><tr><th>Page</th><th>Read it to learn</th></tr></thead><tbody>
+<tr><td><a href="architecture.html">Architecture</a></td><td>The parts, how they talk to each other, and why</td></tr>
+<tr><td><a href="strategies-and-kite-api.html">Strategies and the Kite API</a></td><td>All 13 strategies with charts, how to combine them, orders, and which Kite functions are used</td></tr>
+<tr><td><a href="design.html">Design</a></td><td>Requirements, page design, HLD, LLD, data flow, grounding, roles, idempotency, TTL, scaling, SLA</td></tr></tbody></table></section>
+<section><h2>Diagrams as images</h2><p>For your own slides or notes. SVG stays sharp at any size.</p><table class="stack"><thead><tr><th>Diagram</th><th>Files</th></tr></thead><tbody><tr><td>The complete system</td><td><a href="diagrams/system.svg">SVG</a>, <a href="diagrams/system.png">PNG</a></td></tr><tr><td>The seven agents</td><td><a href="diagrams/agents.svg">SVG</a>, <a href="diagrams/agents.png">PNG</a></td></tr><tr><td>From a plan to an order</td><td><a href="diagrams/order-flow.svg">SVG</a>, <a href="diagrams/order-flow.png">PNG</a></td></tr><tr><td>Plug-ins, kit and services</td><td><a href="diagrams/plug-ins.svg">SVG</a>, <a href="diagrams/plug-ins.png">PNG</a></td></tr><tr><td>How invented numbers are caught</td><td><a href="diagrams/grounding.svg">SVG</a>, <a href="diagrams/grounding.png">PNG</a></td></tr><tr><td>States of a question</td><td><a href="diagrams/question-states.svg">SVG</a>, <a href="diagrams/question-states.png">PNG</a></td></tr><tr><td>The same request twice</td><td><a href="diagrams/idempotency.svg">SVG</a>, <a href="diagrams/idempotency.png">PNG</a></td></tr><tr><td>Database areas and tables</td><td><a href="diagrams/database.svg">SVG</a>, <a href="diagrams/database.png">PNG</a></td></tr></tbody></table></section>
+</body>
+</html>

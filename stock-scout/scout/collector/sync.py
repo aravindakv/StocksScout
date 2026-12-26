@@ -1,0 +1,186 @@
+"""Copies daily candles and holdings from Kite into Stock Scout.
+
+  python -m scout.collector.sync                 daily sync (needs `kite auth login` first)
+  python -m scout.collector.sync --demo          fills the system with invented stocks instead
+  python -m scout.collector.sync --rebuild       recalculates the fields from the stored candles
+
+It runs on the host, next to the Kite session, and pushes data into the containers.
+The session, which could place orders, therefore never enters a container.
+"""
+
+import argparse
+import csv
+import os
+import pathlib
+import sys
+from collections.abc import Callable
+from datetime import date, datetime, time, timedelta
+from typing import Any, NoReturn
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import httpx
+import structlog
+
+from scout.collector.kite_cli import Candle, KiteCli, KiteError, LoginRequired
+from scout.common.resilience import CircuitOpenError
+from scout.common.service import configure_logging
+from scout_sdk.sample import demo_holdings, demo_universe
+
+log = structlog.get_logger()
+IST = ZoneInfo("Asia/Kolkata")
+WINDOW = timedelta(days=1999)  # Kite's limit for daily candles is 2,000 days per request
+OLDEST = date(1990, 1, 1)
+OVERLAP = timedelta(days=10)
+
+
+def last_complete_day(now: datetime) -> date:
+    """Today's candle is still moving until the market has closed, so use it only after 16:00 IST."""
+    return now.date() if now.time() >= time(16, 0) else now.date() - timedelta(days=1)
+
+
+def full_history(kite: KiteCli, token: int, end: date) -> list[Candle]:
+    """Pages backwards until Kite has no older candles."""
+    pages: list[list[Candle]] = []
+    while end > OLDEST:
+        start = max(OLDEST, end - WINDOW)
+        page = kite.daily_candles(token, start, end)
+        if not page:
+            break
+        pages.append(page)
+        end = start - timedelta(days=1)
+    return [c for page in reversed(pages) for c in page]
+
+
+class Scout:
+    """Client for the gateway's ingest routes."""
+
+    def __init__(self, url: str, key: str) -> None:
+        self.http = httpx.Client(base_url=url, headers={"authorization": f"Bearer {key}"}, timeout=60)
+
+    def call(self, method: str, path: str, body: Any = None) -> Any:
+        r = self.http.request(method, f"/api/ingest{path}", json=body)
+        r.raise_for_status()
+        return r.json()
+
+    def put_candles(self, symbol: str, mode: str, candles: list[Candle]) -> str:
+        return self.call("PUT", "/candles", {"symbol": symbol, "mode": mode, "candles": candles})["status"]
+
+
+def from_environment() -> Scout:
+    return Scout(os.environ.get("SCOUT_URL", "http://localhost:8080"), os.environ["INGEST_KEY"])
+
+
+def explain_errors(main: Callable[[], int]) -> NoReturn:
+    """Runs a program of this folder and turns connection problems into one readable line."""
+    try:
+        sys.exit(main())
+    except httpx.ConnectError:
+        sys.exit("Stock Scout does not answer. Start it with: docker compose up -d --wait")
+    except httpx.HTTPStatusError as exc:
+        sys.exit(f"Stock Scout refused the data ({exc.response.status_code}): {exc.response.text[:300]}")
+
+
+def read_universe(path: pathlib.Path) -> list[str]:
+    """Reads the `Symbol` column. The NIFTY 500 file from niftyindices.com works unchanged."""
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        symbols = [row["Symbol"].strip() for row in csv.DictReader(f)]
+    return sorted({s for s in symbols if s and not s.startswith("DUMMY")})
+
+
+def sync_symbol(kite: KiteCli, scout: Scout, state: dict[str, Any], end: date) -> str:
+    symbol, token = state["symbol"], state["instrument_token"]
+    if state["last_date"]:
+        last = date.fromisoformat(state["last_date"])
+        if last >= end:
+            return "current"
+        candles = kite.daily_candles(token, last - OVERLAP, end)
+        if candles and scout.put_candles(symbol, "append", candles) == "ok":
+            return "updated"
+    candles = full_history(kite, token, end)
+    if not candles:
+        return "no data"
+    scout.put_candles(symbol, "replace", candles)
+    return "loaded in full"
+
+
+def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
+    kite.check_session()
+    wanted, listed = read_universe(universe), kite.nse_equities()
+    if missing := [s for s in wanted if s not in listed]:
+        log.warning("not_on_nse", symbols=missing)
+    items = [
+        {
+            "symbol": s,
+            "name": listed[s].get("name") or "",
+            "instrument_token": int(listed[s]["instrument_token"]),
+            "tick_size": listed[s].get("tick_size") or 0.05,
+        }
+        for s in wanted
+        if s in listed
+    ]
+    scout.call("PUT", "/instruments", items)
+    scout.call("PUT", "/holdings", kite.holdings())
+
+    outcomes: dict[str, int] = {}
+    states = scout.call("GET", "/sync-state")
+    for n, state in enumerate(states, 1):
+        try:
+            outcome = sync_symbol(kite, scout, state, end)
+        except (LoginRequired, CircuitOpenError):
+            raise  # nothing further can succeed; a rerun continues where this one stopped
+        except (KiteError, httpx.HTTPError) as exc:
+            log.error("symbol_failed", symbol=state["symbol"], error=str(exc))
+            outcome = "failed"
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        if n % 25 == 0 or n == len(states):
+            log.info(
+                "progress", done=n, of=len(states), **{k.replace(" ", "_"): v for k, v in outcomes.items()}
+            )
+    return 1 if outcomes.get("failed", 0) > len(states) * 0.05 else 0
+
+
+def load_demo(scout: Scout) -> int:
+    universe = demo_universe(end=last_complete_day(datetime.now(IST)))
+    scout.call(
+        "PUT", "/instruments", [{"symbol": s, "name": n, "instrument_token": t} for s, n, t, _ in universe]
+    )
+    for symbol, _, _, candles in universe:
+        scout.put_candles(symbol, "replace", candles)
+    scout.call("PUT", "/holdings", demo_holdings(universe))
+    log.info("demo_loaded", stocks=len(universe))
+    return 0
+
+
+def rebuild(scout: Scout) -> int:
+    states = scout.call("GET", "/sync-state")
+    for state in states:
+        scout.call("PUT", f"/features/{quote(state['symbol'], safe='')}")
+    log.info("fields_recalculated", stocks=len(states))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--demo", action="store_true", help="load invented stocks, no Kite needed")
+    parser.add_argument("--rebuild", action="store_true", help="recalculate the fields of all stocks")
+    parser.add_argument("--universe", type=pathlib.Path, default=pathlib.Path("data/universe.csv"))
+    args = parser.parse_args()
+    configure_logging("collector")
+    scout = from_environment()
+    if args.demo:
+        return load_demo(scout)
+    if args.rebuild:
+        return rebuild(scout)
+    try:
+        kite = KiteCli(os.environ.get("KITE_BIN", "kite"))
+        return sync(kite, scout, args.universe, last_complete_day(datetime.now(IST)))
+    except (LoginRequired, CircuitOpenError) as exc:
+        log.error("stopped", reason=str(exc))
+        return 2
+
+
+if __name__ == "__main__":
+    explain_errors(main)

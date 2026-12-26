@@ -1,0 +1,2 @@
+# Addresses of RSS or Atom feeds, one per line, that scripts/import.sh news reads.
+# Add only feeds whose terms allow automatic reading. Lines that do not begin with https:// are ignored.

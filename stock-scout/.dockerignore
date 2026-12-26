@@ -1,0 +1,6 @@
+*
+!pyproject.toml
+!scout
+!scout_sdk
+!db
+**/__pycache__

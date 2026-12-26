@@ -1,0 +1,31 @@
+:root { --ink: #17211f; --soft: #55645f; --line: #d5ddd9; --ground: #f4f7f5; --panel: #fff; --accent: #0b6b57;
+  --live: #a32020; --warn: #8a4b00; color-scheme: light dark; }
+@media (prefers-color-scheme: dark) {
+  :root { --ink: #e6edea; --soft: #9db0a9; --line: #33423d; --ground: #101715; --panel: #18211e; --accent: #5cc7ae;
+    --live: #e06a6a; --warn: #e2a65a; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+header { display: flex; align-items: baseline; gap: 1rem; padding: .9rem 1.5rem; border-bottom: 1px solid var(--line); }
+h1 { font-size: 1.25rem; margin: 0; }
+h2 { font-size: 1.05rem; margin: 1.6rem 0 .5rem; }
+#mode { flex: 1; margin: 0; color: var(--soft); }
+.live #mode { color: var(--live); font-weight: 700; }
+main { max-width: 62rem; margin: 0 auto; padding: .5rem 1.5rem 3rem; }
+button { font: inherit; font-weight: 600; padding: .5rem .95rem; border: 1px solid var(--accent); border-radius: 5px;
+  background: var(--accent); color: var(--panel); cursor: pointer; }
+button.quiet { background: none; color: var(--accent); border-color: var(--line); }
+.live #confirm button { background: var(--live); border-color: var(--live); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: .45rem .6rem; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: .45rem .8rem .45rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { font-size: .85rem; color: var(--soft); }
+.n { text-align: right; }
+.warn { color: var(--warn); }
+.bad, #message { color: var(--live); }
+.soft { color: var(--soft); }
+#confirm { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; margin-top: 1rem; }

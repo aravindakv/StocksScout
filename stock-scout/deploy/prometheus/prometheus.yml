@@ -1,0 +1,10 @@
+global: { scrape_interval: 15s, evaluation_interval: 15s }
+rule_files: [alerts.yml, objectives.yml]
+scrape_configs:
+  # DNS discovery finds every replica of a service, also the ones that autoscaling adds.
+  - job_name: services
+    dns_sd_configs:
+      - { names: [gateway, marketdata, screener, agents, orders], type: A, port: 8000, refresh_interval: 10s }
+  - job_name: worker
+    dns_sd_configs:
+      - { names: [worker], type: A, port: 9100, refresh_interval: 10s }

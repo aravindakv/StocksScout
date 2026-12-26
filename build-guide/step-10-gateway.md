@@ -1,0 +1,1674 @@
+# Step 10: The gateway and the web page
+
+**Goal:** the only door to the system. It checks who you are and what you may do, and serves the page.
+
+**More about it:** `docs/10-gateway-and-web.md`
+
+## Create
+
+**`scout/gateway/permissions.py`**
+
+```python
+"""Who may do what. One table, used by the gateway for every route."""
+
+from enum import StrEnum
+
+
+class Permission(StrEnum):
+    SCREENS_RUN = "screens:run"
+    BACKTESTS_RUN = "backtests:run"
+    RESEARCH_ASK = "research:ask"
+    RESEARCH_READ_ALL = "research:read-all"
+    STRATEGIES_WRITE = "strategies:write"
+    HOLDINGS_READ = "holdings:read"
+    SYSTEM_READ = "system:read"
+    ORDERS_PLAN = "orders:plan"
+    ADVICE_READ = "advice:read"
+
+
+_VIEWER = {Permission.SCREENS_RUN}
+_ANALYST = _VIEWER | {Permission.BACKTESTS_RUN, Permission.RESEARCH_ASK, Permission.STRATEGIES_WRITE}
+
+ROLES: dict[str, frozenset[Permission]] = {
+    "viewer": frozenset(_VIEWER),
+    "analyst": frozenset(_ANALYST),
+    # Only the owner of the Zerodha account should be an admin. This role sees the holdings, gets
+    # suggestions (giving them to other people may need a registration with SEBI) and prepares orders.
+    # Placing them needs the order desk and the Kite session on top.
+    "admin": frozenset(Permission),
+}
+```
+
+
+**`scout/gateway/security.py`**
+
+```python
+"""Password hashing, session tokens and rate limits."""
+
+import hashlib
+import hmac
+import secrets
+from datetime import UTC, datetime, timedelta
+
+import jwt
+import structlog
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+
+log = structlog.get_logger()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=2**26)
+    # Colons, not dollar signs: Docker Compose would try to expand a dollar sign in .env.
+    return f"scrypt:15:8:1:{salt.hex()}:{digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        _, log_n, r, p, salt, digest = stored.split(":")
+        got = hashlib.scrypt(
+            password.encode(), salt=bytes.fromhex(salt), n=2 ** int(log_n), r=int(r), p=int(p), maxmem=2**26
+        )
+        return hmac.compare_digest(got.hex(), digest)
+    except ValueError:
+        return False
+
+
+def issue_token(user: str, secret: str, minutes: int) -> str:
+    now = datetime.now(UTC)
+    claims = {"sub": user, "iat": now, "exp": now + timedelta(minutes=minutes), "aud": "stock-scout"}
+    return jwt.encode(claims, secret, algorithm="HS256")
+
+
+def read_token(token: str, secret: str) -> str | None:
+    try:
+        # The algorithm is fixed here; it is never taken from the token.
+        claims = jwt.decode(
+            token, secret, algorithms=["HS256"], audience="stock-scout", options={"require": ["exp", "sub"]}
+        )
+        return claims["sub"]
+    except jwt.InvalidTokenError:
+        return None
+
+
+async def allow(redis: Redis, key: str, limit: int, seconds: int, *, if_down: bool) -> bool:
+    """Fixed-window counter in Redis, so that all gateway replicas share one count.
+    `if_down` says what happens without Redis: reads continue, logins do not."""
+    try:
+        name = f"rate:{key}:{seconds}"
+        async with redis.pipeline(transaction=True) as p:
+            p.incr(name)
+            p.expire(name, seconds, nx=True)
+            count, _ = await p.execute()
+        return int(count) <= limit
+    except RedisError:
+        log.error("rate_limiter_unavailable", allowed=if_down)
+        return if_down
+```
+
+
+**`scout/gateway/users.py`**
+
+```python
+"""The people who may sign in. Managed on the command line, so no web page can create an admin.
+
+docker compose exec gateway python -m scout.gateway.users add ravi analyst
+docker compose exec gateway python -m scout.gateway.users role ravi viewer
+docker compose exec gateway python -m scout.gateway.users password ravi
+docker compose exec gateway python -m scout.gateway.users disable ravi
+docker compose exec gateway python -m scout.gateway.users list
+"""
+
+import argparse
+import getpass
+import os
+import sys
+import time
+from dataclasses import dataclass
+
+import psycopg
+
+from scout.common.db import Pool
+from scout.gateway.permissions import ROLES
+from scout.gateway.security import hash_password
+
+CACHE_SECONDS = 30
+
+
+@dataclass(frozen=True)
+class User:
+    username: str
+    password_hash: str
+    role: str
+
+
+class Users:
+    """Looks people up on every request, with a short cache. The session itself carries only the name,
+    so a changed role or a disabled account takes effect within 30 seconds, not when the session ends."""
+
+    def __init__(self, pool: Pool) -> None:
+        self.pool = pool
+        self._cache: dict[str, tuple[float, User | None]] = {}
+
+    async def get(self, username: str, *, fresh: bool = False) -> User | None:
+        cached = self._cache.get(username)
+        if cached and not fresh and time.monotonic() - cached[0] < CACHE_SECONDS:
+            return cached[1]
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "select username, password_hash, role from users where username = %s and not disabled",
+                (username,),
+            )
+            row = await cur.fetchone()
+        user = User(**row) if row else None
+        if len(self._cache) > 1000:  # names that do not exist must not fill the memory
+            self._cache.clear()
+        self._cache[username] = (time.monotonic(), user)
+        return user
+
+    async def ensure_first_admin(self, username: str, password_hash: str) -> None:
+        """Creates the admin from .env if nobody exists yet. Several replicas may try at once."""
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """insert into users (username, password_hash, role) select %s, %s, 'admin'
+                   where not exists (select 1 from users) on conflict do nothing""",
+                (username, password_hash),
+            )
+
+
+def ask_password() -> str:
+    password = getpass.getpass("Password (12 characters or more): ")
+    if len(password) < 12:
+        sys.exit("The password is too short.")
+    if password != getpass.getpass("Repeat the password: "):
+        sys.exit("The passwords differ.")
+    return hash_password(password)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("action", choices=["add", "role", "password", "disable", "enable", "list"])
+    parser.add_argument("username", nargs="?")
+    parser.add_argument("role", nargs="?", choices=list(ROLES))
+    args = parser.parse_args()
+    if args.action != "list" and not args.username:
+        parser.error("name the user")
+    if args.action in ("add", "role") and not args.role:
+        parser.error("name the role: " + ", ".join(ROLES))
+    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+        if args.action == "list":
+            for name, role, disabled in conn.execute("select username, role, disabled from users order by 1"):
+                print(f"{name:<20} {role:<8} {'disabled' if disabled else ''}")
+            return
+        if args.action == "add":
+            try:
+                conn.execute(
+                    "insert into users (username, password_hash, role) values (%s, %s, %s)",
+                    (args.username, ask_password(), args.role),
+                )
+            except psycopg.errors.UniqueViolation:
+                sys.exit("This name exists already.")
+            except psycopg.errors.CheckViolation:
+                sys.exit("Use 2 to 40 lower-case letters, digits, dots, dashes or underscores.")
+            print("done")
+            return
+        column, value = {
+            "role": ("role", args.role),
+            "password": ("password_hash", ask_password() if args.action == "password" else None),
+            "disable": ("disabled", True),
+            "enable": ("disabled", False),
+        }[args.action]
+        done = conn.execute(f"update users set {column} = %s where username = %s", (value, args.username))  # noqa: S608
+        if done.rowcount == 0:
+            sys.exit("No such user.")
+        left = conn.execute("select count(*) from users where role = 'admin' and not disabled").fetchone()
+        if left and left[0] == 0:
+            conn.rollback()
+            sys.exit("Nothing changed: this is the last admin.")
+    print("done")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+
+**`scout/gateway/app.py`**
+
+```python
+"""API gateway: the only service that the outside can reach. It signs people in, limits the request
+rate, and forwards a fixed list of routes. A route that is not written here does not exist."""
+
+import asyncio
+import hmac
+import pathlib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
+from urllib.parse import quote
+from uuid import UUID
+
+from fastapi import (
+    APIRouter,
+    Body,
+    Cookie,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+)
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from redis.asyncio import Redis
+
+from scout.common.config import CommonSettings
+from scout.common.contracts import (
+    Accounts,
+    AdviceRequest,
+    AllocationRequest,
+    BacktestRequest,
+    CandleBatch,
+    ChosenStocks,
+    ClaudeReply,
+    CustomStrategy,
+    ExplainRequest,
+    Holding,
+    IdempotencyKey,
+    Instrument,
+    LineReport,
+    NewsItem,
+    PlanDraft,
+    PlanRequest,
+    Quote,
+    ResearchJob,
+    ResearchRequest,
+    ScreenRequest,
+    StockTestRequest,
+    Symbol,
+)
+from scout.common.db import make_pool, ping
+from scout.common.resilience import ResilientClient
+from scout.common.service import create_app
+from scout.gateway.permissions import ROLES, Permission
+from scout.gateway.security import allow, hash_password, issue_token, read_token, verify_password
+from scout.gateway.users import User, Users
+
+STATIC = pathlib.Path(__file__).parent / "static"
+
+
+class GatewaySettings(CommonSettings):
+    scout_user: str = "admin"
+    scout_password_hash: str
+    session_secret: str = Field(min_length=32)
+    session_minutes: int = 60
+    user_requests_per_minute: int = 120
+    login_attempts_per_minute: int = 5
+    ingest_key: str = Field(min_length=24)
+    desk_key: str = Field(min_length=24)
+    bridge_key: str = Field(min_length=24)
+    llm_provider: str = "stub"
+    cookie_secure: bool = False  # set to true as soon as the site is served over HTTPS
+
+
+settings = GatewaySettings()  # type: ignore[call-arg]
+pool = make_pool(settings.database_url, max_size=3)
+users = Users(pool)
+NOBODY = hash_password("nobody")  # checked when a name does not exist, so that both cases take equally long
+redis = Redis.from_url(settings.redis_url, decode_responses=True)
+market = ResilientClient("marketdata", settings.marketdata_url, settings.internal_token, timeout=30)
+screener = ResilientClient("screener", settings.screener_url, settings.internal_token, timeout=30)
+# Backtests are slow, so they get their own client. A slow backtest cannot open the breaker of screens.
+backtests = ResilientClient("screener-backtest", settings.screener_url, settings.internal_token, timeout=120)
+orders = ResilientClient("orders", settings.orders_url, settings.internal_token, timeout=30)
+agents = ResilientClient("agents", settings.agents_url, settings.internal_token, timeout=10)
+# scripts/claude.sh waits up to 20 seconds for a question, so it needs more time than people do.
+claude = ResilientClient("agents-claude", settings.agents_url, settings.internal_token, timeout=40)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    await pool.open()
+    await users.ensure_first_admin(settings.scout_user, settings.scout_password_hash)
+    yield
+    for client in (market, screener, backtests, agents, claude, orders):
+        await client.aclose()
+    await redis.aclose()
+    await pool.close()
+
+
+app = create_app("gateway", lifespan=lifespan, ready=lambda: ping(pool), log_level=settings.log_level)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next: Any) -> Response:
+    response: Response = await call_next(request)
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# ---------------- who is calling, and what may they do ----------------
+async def signed_in(
+    request: Request,
+    session: Annotated[str, Cookie()] = "",
+    x_requested_with: Annotated[str, Header()] = "",
+) -> User:
+    name = read_token(session, settings.session_secret)
+    user = await users.get(name) if name else None
+    if user is None:
+        raise HTTPException(401, "please sign in")
+    # Another site can make a browser send a form, but not this header.
+    if request.method not in ("GET", "HEAD") and x_requested_with != "stock-scout":
+        raise HTTPException(403, "missing request header")
+    if not await allow(redis, f"user:{user.username}", settings.user_requests_per_minute, 60, if_down=True):
+        raise HTTPException(429, "too many requests, wait a minute", {"Retry-After": "60"})
+    return user
+
+
+Person = Annotated[User, Depends(signed_in)]
+
+
+def needs(permission: Permission) -> Any:
+    """Route dependency. Every route for people names the permission it needs; a test enforces it."""
+
+    async def check(user: Person) -> None:
+        if permission not in ROLES[user.role]:
+            raise HTTPException(403, f"your role ({user.role}) does not allow this")
+
+    check.permission = permission  # type: ignore[attr-defined]
+    return Depends(check)
+
+
+async def collector(authorization: Annotated[str, Header()] = "") -> None:
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {settings.ingest_key}".encode()):
+        raise HTTPException(401, "wrong ingest key")
+
+
+async def order_desk(authorization: Annotated[str, Header()] = "") -> None:
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {settings.desk_key}".encode()):
+        raise HTTPException(401, "wrong desk key")
+
+
+async def claude_program(authorization: Annotated[str, Header()] = "") -> None:
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {settings.bridge_key}".encode()):
+        raise HTTPException(401, "wrong bridge key")
+
+
+class Login(BaseModel):
+    username: str = Field(max_length=80)
+    password: str = Field(max_length=200)
+
+
+def client_ip(request: Request) -> str:
+    """The last entry is the one that our own load balancer added; earlier ones can be forged."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    return forwarded.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
+
+
+@app.post("/api/login")
+async def login(body: Login, request: Request, response: Response) -> dict[str, str]:
+    if not await allow(
+        redis, f"login:{client_ip(request)}", settings.login_attempts_per_minute, 60, if_down=False
+    ):
+        raise HTTPException(429, "too many attempts, wait a minute", {"Retry-After": "60"})
+    user = await users.get(body.username, fresh=True)
+    if not verify_password(body.password, user.password_hash if user else NOBODY) or user is None:
+        raise HTTPException(401, "wrong name or password")
+    response.set_cookie(
+        "session",
+        issue_token(user.username, settings.session_secret, settings.session_minutes),
+        max_age=settings.session_minutes * 60,
+        httponly=True,
+        samesite="strict",
+        secure=settings.cookie_secure,
+    )
+    return {"user": user.username}
+
+
+@app.post("/api/logout")
+async def logout(response: Response) -> dict[str, str]:
+    response.delete_cookie("session")
+    return {"status": "signed out"}
+
+
+# ---------------- routes for people ----------------
+api = APIRouter(prefix="/api")
+P = Permission
+
+
+@api.get("/me")
+async def me(user: Person) -> dict[str, Any]:
+    """The page hides what a role may not do. The protection is the check on each route."""
+    return {
+        "user": user.username,
+        "role": user.role,
+        "permissions": sorted(ROLES[user.role]),
+        "language_model": settings.llm_provider != "stub",
+    }
+
+
+@api.get("/strategies", dependencies=[needs(P.SCREENS_RUN)])
+async def strategies() -> Any:
+    return await screener.request("GET", "/v1/strategies")
+
+
+@api.get("/fields", dependencies=[needs(P.SCREENS_RUN)])
+async def fields() -> Any:
+    return await screener.request("GET", "/v1/fields")
+
+
+@api.post("/screens", dependencies=[needs(P.SCREENS_RUN)])
+async def screens(req: ScreenRequest) -> Any:
+    return await screener.request(
+        "POST", "/v1/screens", json=req.model_dump(mode="json", exclude_none=True), idempotent=True
+    )
+
+
+@api.post("/custom-strategies", status_code=201, dependencies=[needs(P.STRATEGIES_WRITE)])
+async def save_strategy(req: CustomStrategy) -> Any:
+    return await screener.request(
+        "POST", "/v1/custom-strategies", json=req.model_dump(mode="json", exclude_none=True)
+    )
+
+
+@api.delete("/custom-strategies/{strategy_id}", dependencies=[needs(P.STRATEGIES_WRITE)])
+async def delete_strategy(strategy_id: Annotated[str, Path(pattern=r"^custom_[a-z0-9_]{1,80}$")]) -> Any:
+    return await screener.request("DELETE", f"/v1/custom-strategies/{strategy_id}", idempotent=False)
+
+
+async def limit_backtests(user: User) -> None:
+    if not await allow(redis, f"backtest:{user.username}", 10, 60, if_down=True):
+        raise HTTPException(429, "at most 10 backtests a minute", {"Retry-After": "60"})
+
+
+@api.post("/backtests/stocks", dependencies=[needs(P.BACKTESTS_RUN)])
+async def run_stock_test(req: StockTestRequest, user: Person) -> Any:
+    await limit_backtests(user)
+    body = req.model_dump(mode="json", exclude_none=True)
+    return await backtests.request("POST", "/v1/backtests/stocks", json=body, idempotent=True)
+
+
+@api.post("/backtests", dependencies=[needs(P.BACKTESTS_RUN)])
+async def run_backtest(req: BacktestRequest, user: Person) -> Any:
+    await limit_backtests(user)
+    return await backtests.request(
+        "POST", "/v1/backtests", json=req.model_dump(mode="json", exclude_none=True)
+    )
+
+
+async def start_job(user: User, key: str | None, question: str, symbol: str | None = None) -> Any:
+    # Each one can cost money.
+    if not await allow(redis, f"research:{user.username}", 60, 3600, if_down=False):
+        raise HTTPException(429, "at most 60 questions an hour", {"Retry-After": "600"})
+    job = ResearchJob(
+        question=question,
+        owner=user.username,
+        may_see_holdings=P.HOLDINGS_READ in ROLES[user.role],
+        is_owner=user.username == settings.scout_user,
+        symbol=symbol,
+        idempotency_key=key,
+    )
+    # With a key, sending twice is harmless, so a failed call may be repeated.
+    return await agents.request("POST", "/v1/research", json=job.model_dump(), idempotent=bool(key))
+
+
+@api.post("/research", status_code=202, dependencies=[needs(P.RESEARCH_ASK)])
+async def research(
+    req: ResearchRequest, user: Person, idempotency_key: Annotated[IdempotencyKey | None, Header()] = None
+) -> Any:
+    return await start_job(user, idempotency_key, req.question)
+
+
+@api.get("/research/{job_id}", dependencies=[needs(P.RESEARCH_ASK)])
+async def research_result(job_id: UUID, user: Person) -> Any:
+    owner = None if P.RESEARCH_READ_ALL in ROLES[user.role] else user.username
+    return await agents.request("GET", f"/v1/research/{job_id}", params={"owner": owner} if owner else None)
+
+
+@api.get("/holdings", dependencies=[needs(P.HOLDINGS_READ)])
+async def holdings() -> Any:
+    return await market.request("GET", "/v1/holdings")
+
+
+@api.get("/quotes", dependencies=[needs(P.SCREENS_RUN)])
+async def quotes() -> Any:
+    """The live prices, for the page to refresh its tables."""
+    return (await market.request("GET", "/v1/today"))["quotes"]
+
+
+@api.post("/advice", dependencies=[needs(P.ADVICE_READ)])
+async def suggestions(req: AdviceRequest) -> Any:
+    return await screener.request("POST", "/v1/advice", json=req.model_dump(mode="json"), idempotent=True)
+
+
+@api.post("/advice/explain", status_code=202, dependencies=[needs(P.ADVICE_READ)])
+async def explain_suggestion(
+    req: ExplainRequest, user: Person, idempotency_key: Annotated[IdempotencyKey | None, Header()] = None
+) -> Any:
+    """A job like a question. The page reads the answer from /api/research/{job_id}."""
+    return await start_job(user, idempotency_key, f"Explain the suggestion for {req.symbol}", req.symbol)
+
+
+@api.post("/advice/backtest/stocks", dependencies=[needs(P.ADVICE_READ)])
+async def test_the_rules_on_stocks(req: ChosenStocks, user: Person) -> Any:
+    await limit_backtests(user)
+    return await backtests.request(
+        "POST", "/v1/advice/backtest/stocks", json=req.model_dump(), idempotent=True
+    )
+
+
+@api.post("/advice/backtest", dependencies=[needs(P.ADVICE_READ)])
+async def test_the_rules(user: Person) -> Any:
+    await limit_backtests(user)
+    return await backtests.request("POST", "/v1/advice/backtest", idempotent=True)
+
+
+@api.get("/system", dependencies=[needs(P.SYSTEM_READ)])
+async def system(days: Annotated[int, Query(ge=1, le=90)] = 7) -> dict[str, Any]:
+    plugins, llm = await asyncio.gather(
+        screener.request("GET", "/v1/plugins"),
+        agents.request("GET", "/v1/llm-summary", params={"days": days}),
+    )
+    return {"plugins": plugins, "llm": llm}
+
+
+@api.post("/allocations", dependencies=[needs(P.ORDERS_PLAN)])
+async def suggest_allocation(req: AllocationRequest) -> Any:
+    return await orders.request("POST", "/v1/allocations", json=req.model_dump(mode="json"), idempotent=True)
+
+
+@api.post("/order-plans", status_code=201, dependencies=[needs(P.ORDERS_PLAN)])
+async def create_order_plan(
+    req: PlanRequest, user: Person, idempotency_key: Annotated[IdempotencyKey, Header()]
+) -> Any:
+    draft = PlanDraft(**req.model_dump(), owner=user.username, idempotency_key=idempotency_key)
+    return await orders.request("POST", "/v1/plans", json=draft.model_dump(mode="json"), idempotent=True)
+
+
+@api.get("/order-plans", dependencies=[needs(P.ORDERS_PLAN)])
+async def order_plans() -> Any:
+    return await orders.request("GET", "/v1/plans")
+
+
+@api.post("/order-plans/{plan_id}/cancel", dependencies=[needs(P.ORDERS_PLAN)])
+async def cancel_order_plan(plan_id: UUID) -> Any:
+    return await orders.request("POST", f"/v1/plans/{plan_id}/cancel")
+
+
+# ---------------- routes for the order desk ----------------
+desk = APIRouter(prefix="/api/desk", dependencies=[Depends(order_desk)])
+
+
+@desk.get("/plans")
+async def desk_plans() -> Any:
+    return await orders.request("GET", "/v1/desk/plans")
+
+
+@desk.post("/plans/{plan_id}/claim")
+async def desk_claim(plan_id: UUID) -> Any:
+    return await orders.request("POST", f"/v1/desk/plans/{plan_id}/claim")
+
+
+@desk.put("/plans/{plan_id}/lines/{line}")
+async def desk_report(plan_id: UUID, line: int, report: LineReport) -> Any:
+    return await orders.request("PUT", f"/v1/desk/plans/{plan_id}/lines/{line}", json=report.model_dump())
+
+
+# ---------------- routes for scripts/claude.sh ----------------
+bridge = APIRouter(prefix="/api/claude", dependencies=[Depends(claude_program)])
+
+
+@bridge.post("/next")
+async def claude_next() -> Any:
+    return await claude.request("POST", "/v1/claude/next")
+
+
+@bridge.post("/replies/{question_id}")
+async def claude_reply(question_id: UUID, reply: ClaudeReply) -> Any:
+    return await claude.request("POST", f"/v1/claude/replies/{question_id}", json=reply.model_dump())
+
+
+# ---------------- routes for the collector ----------------
+ingest = APIRouter(prefix="/api/ingest", dependencies=[Depends(collector)])
+
+
+@ingest.put("/instruments")
+async def put_instruments(items: Annotated[list[Instrument], Body(max_length=3000)]) -> Any:
+    return await market.request("PUT", "/v1/instruments", json=[i.model_dump() for i in items])
+
+
+@ingest.put("/candles")
+async def put_candles(batch: CandleBatch) -> Any:
+    return await market.request("PUT", "/v1/candles", json=batch.model_dump(mode="json"))
+
+
+@ingest.put("/features/{symbol}")
+async def rebuild_features(symbol: Symbol) -> Any:
+    return await market.request("PUT", f"/v1/features/{quote(symbol, safe='')}")
+
+
+@ingest.put("/holdings")
+async def put_holdings(items: Annotated[list[Holding], Body(max_length=2000)]) -> Any:
+    return await market.request("PUT", "/v1/holdings", json=[i.model_dump() for i in items])
+
+
+@ingest.put("/quotes")
+async def put_quotes(items: Annotated[list[Quote], Body(max_length=3000)]) -> Any:
+    return await market.request("PUT", "/v1/quotes", json=[i.model_dump(mode="json") for i in items])
+
+
+@ingest.put("/accounts")
+async def put_accounts(items: Annotated[list[Accounts], Body(max_length=3000)]) -> Any:
+    return await market.request("PUT", "/v1/accounts", json=[i.model_dump(mode="json") for i in items])
+
+
+@ingest.put("/news")
+async def put_news(items: Annotated[list[NewsItem], Body(max_length=3000)]) -> Any:
+    return await market.request("PUT", "/v1/news", json=[i.model_dump(mode="json") for i in items])
+
+
+@ingest.get("/sync-state")
+async def sync_state() -> Any:
+    return await market.request("GET", "/v1/sync-state")
+
+
+app.include_router(api)
+app.include_router(ingest)
+app.include_router(desk)
+app.include_router(bridge)
+
+
+# ---------------- web page ----------------
+@app.get("/", include_in_schema=False)
+async def index() -> FileResponse:
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/static/{name}", include_in_schema=False)
+async def static(name: str) -> FileResponse:
+    if name not in ("app.js", "style.css"):
+        raise HTTPException(404)
+    return FileResponse(STATIC / name, headers={"Cache-Control": "no-cache"})
+```
+
+
+The page. It has no framework and no build step. For the style sheet, `check.py 10 --write` saves you some typing.
+
+**`scout/gateway/static/index.html`**
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stock Scout</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Stock Scout</h1>
+  <p id="as-of"></p>
+  <button id="advice" class="quiet" data-needs="advice:read" hidden>Suggestions</button>
+  <button id="holdings" class="quiet" data-needs="advice:read" hidden>Holdings</button>
+  <button id="orders" class="quiet" data-needs="orders:plan" hidden>Orders</button>
+  <button id="system" class="quiet" data-needs="system:read" hidden>System</button>
+  <button id="logout" class="quiet" hidden>Sign out</button>
+</header>
+
+<main id="login" hidden>
+  <form id="login-form" class="narrow">
+    <h2>Sign in</h2>
+    <label>Name <input name="username" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button>Sign in</button>
+    <p class="error" role="alert"></p>
+  </form>
+</main>
+
+<main id="app" hidden>
+  <section class="controls" aria-label="Screen settings">
+    <form id="ask" data-needs="research:ask">
+      <h2>Ask the agents</h2>
+      <label for="question">Describe the stocks you want to find</label>
+      <textarea id="question" name="question" rows="3" maxlength="600" required
+        placeholder="Stocks well below their all-time high that have stayed under the 200-day average"></textarea>
+      <button>Ask</button>
+    </form>
+
+    <form id="screen">
+      <h2>Run a screen yourself</h2>
+      <div id="parts"></div>
+      <button type="button" id="add-part" class="quiet">+ Add strategy</button>
+      <label id="need-row" hidden>A stock must match <select id="need"></select></label>
+      <label>Least traded value, ₹ crore a day <input id="turnover" type="number" min="0" step="any" value="5"></label>
+      <fieldset>
+        <legend>Extra criteria</legend>
+        <div id="rules"></div>
+        <button type="button" id="add-rule" class="quiet">Add a criterion</button>
+      </fieldset>
+      <div class="two">
+        <label>Sort by <select id="rank"></select></label>
+        <label>Show <input id="limit" type="number" min="1" max="200" value="20"></label>
+      </div>
+      <div class="actions">
+        <button>Run screen</button>
+        <button type="button" id="backtest" class="quiet" data-needs="backtests:run">Backtest</button>
+        <button type="button" id="save" class="quiet" data-needs="strategies:write">Save as strategy</button>
+        <button type="button" id="delete" class="quiet" hidden>Delete</button>
+      </div>
+      <div class="try-one" data-needs="backtests:run">
+        <label>Test these settings on one stock <input id="one-stock" maxlength="30" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="INFY"></label>
+        <button type="button" id="test-one" class="quiet">Test on the past</button>
+      </div>
+    </form>
+  </section>
+  <section id="output" aria-live="polite"><p class="empty">Ask a question or run a screen. Results appear here.</p></section>
+</main>
+</body>
+</html>
+```
+
+
+**`scout/gateway/static/app.js`**
+
+```javascript
+"use strict";
+const $ = (s) => document.querySelector(s);
+let strategies = [], fields = {}, me = { permissions: [] };
+
+/** Builds an element. Text is always set as text, never as HTML, so data cannot inject markup. */
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter((c) => c != null));
+  return node;
+}
+
+async function api(method, path, body, headers = {}) {
+  const r = await fetch(`/api${path}`, {
+    method,
+    headers: { "content-type": "application/json", "x-requested-with": "stock-scout", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== "/login") show("login");
+  if (!r.ok) {
+    const d = data.detail;
+    throw Object.assign(new Error(Array.isArray(d) ? d.map((x) => `${x.loc.at(-1)}: ${x.msg}`).join("; ") : d || "Something went wrong. Try again."), { status: r.status });
+  }
+  return data;
+}
+
+function show(view) {
+  $("#login").hidden = view !== "login";
+  $("#app").hidden = view !== "app";
+  $("#logout").hidden = view !== "app";
+  // Hiding is a convenience. The gateway checks every request itself.
+  document.querySelectorAll("[data-needs]").forEach((n) => { n.hidden = view !== "app" || !may(n.dataset.needs); });
+}
+
+const may = (permission) => me.permissions.includes(permission);
+const output = (...nodes) => {
+  $("#output").replaceChildren(...nodes.filter(Boolean));
+  $("#output").scrollIntoView({ block: "start" }); // the form can be longer than the window
+  refreshLive();
+};
+const fail = (e) => output(el("p", { className: "error", role: "alert", textContent: e.message }));
+const number = (v) => (v == null ? "–" : v.toLocaleString("en-IN", { maximumFractionDigits: 2 }));
+
+/** Disables the button while the work runs, so that a double click does not run it twice. */
+async function busy(button, work) {
+  button.disabled = true;
+  try { await work(); } catch (e) { fail(e); } finally { button.disabled = false; }
+}
+
+// ---------- settings ----------
+async function load(selected) {
+  [me, strategies, fields] = await Promise.all([api("GET", "/me"), api("GET", "/strategies"), api("GET", "/fields")]);
+  $("#rank").replaceChildren(new Option("best fit, or the strategy's own order", ""), ...Object.keys(fields).map((f) => new Option(f, f)));
+  $("#parts").replaceChildren();
+  addPart(selected);
+  show("app");
+}
+
+const byId = (id) => strategies.find((s) => s.id === id);
+const parts = () => [...document.querySelectorAll(".part")];
+
+/** One strategy with its settings. The + button adds more of them. */
+function addPart(selected) {
+  const used = parts().map((p) => p.querySelector(".strategy").value);
+  // A saved combination already consists of several strategies, so it can only stand first.
+  const choices = strategies.filter((s) => !used.length || !s.parts.length);
+  const select = el("select", { className: "strategy" }, ...choices.map((s) => new Option(s.name, s.id)));
+  select.value = selected ?? choices.find((s) => !used.includes(s.id))?.id;
+  const remove = el("button", { type: "button", className: "quiet remove", textContent: "×", ariaLabel: "Remove this strategy", onclick: () => { part.remove(); arrange(); } });
+  const weight = el("label", { className: "weight" }, "Counts ", el("input", { type: "number", min: 0.1, max: 10, step: 0.1, value: 1 }), el("small", { textContent: "times as much as a strategy with 1" }));
+  const about = el("details", {}, el("summary", { textContent: "Idea, settings and weight" }), el("p", { className: "idea" }), el("p", { className: "risk" }), el("div", { className: "params" }), weight);
+  about.addEventListener("invalid", () => { about.open = true; }, true); // a wrong value must not hide in a closed box
+  const part = el("div", { className: "part" }, el("div", { className: "choice" }, el("label", {}, "Strategy ", select), remove), about);
+  select.onchange = () => { describe(part); arrange(); };
+  $("#parts").append(part);
+  parts().forEach((p) => { p.querySelector("details").open = false; });
+  describe(part);
+  arrange();
+}
+
+function describe(part) {
+  const s = byId(part.querySelector(".strategy").value);
+  part.querySelector(".idea").textContent = s.idea;
+  part.querySelector(".risk").textContent = s.risk;
+  part.querySelector(".params").replaceChildren(...Object.entries(s.params).map(([name, p]) =>
+    el("label", { textContent: name.replaceAll("_", " ") },
+      el("input", { type: "number", step: "any", name, value: p.default }),
+      el("small", { textContent: p.description }))));
+}
+
+/** Shows what only makes sense with several strategies, and keeps the "must match" choice in step. */
+function arrange() {
+  const n = parts().length, before = Number($("#need").value) || 1;
+  parts().forEach((p) => {
+    for (const only of [".weight", ".remove", "summary"]) p.querySelector(only).hidden = n < 2;
+    if (n < 2) p.querySelector("details").open = true;
+  });
+  $("#need-row").hidden = n < 2;
+  $("#need").replaceChildren(...Array.from({ length: n }, (_, i) => i + 1).map((k) =>
+    new Option(k === 1 ? "at least one, best fit first" : k === n ? `all ${n}` : `at least ${k} of ${n}`, k)));
+  $("#need").value = Math.min(before, n);
+  $("#add-part").disabled = n >= 8;
+  $("#delete").hidden = n > 1 || !byId(parts()[0].querySelector(".strategy").value).custom || !may("strategies:write");
+}
+
+function addRule() {
+  const row = el("div", { className: "rule" },
+    el("select", { ariaLabel: "Field" }, ...Object.entries(fields).map(([k, v]) => el("option", { value: k, textContent: k, title: v }))),
+    el("select", { ariaLabel: "Comparison" }, ...["<", "<=", ">", ">="].map((o) => new Option(o, o))),
+    el("input", { type: "number", step: "any", required: true, ariaLabel: "Value" }),
+    el("button", { type: "button", className: "quiet", textContent: "×", ariaLabel: "Remove criterion" }));
+  row.lastChild.onclick = () => row.remove();
+  $("#rules").append(row);
+}
+
+function readForm() {
+  const [first, ...more] = parts().map((p) => ({
+    strategy_id: p.querySelector(".strategy").value,
+    params: Object.fromEntries([...p.querySelectorAll(".params input")].map((i) => [i.name, Number(i.value)])),
+    weight: Number(p.querySelector(".weight input").value),
+  }));
+  const extra_rules = [...document.querySelectorAll(".rule")].map((r) => ({
+    field: r.children[0].value, op: r.children[1].value, value: Number(r.children[2].value) }));
+  const form = { ...first, more, extra_rules, min_turnover_cr: Number($("#turnover").value), limit: Number($("#limit").value) };
+  if (more.length) form.need = Number($("#need").value); // a saved combination alone keeps its own number
+  return form;
+}
+
+// ---------- results ----------
+const label = (field) => ({ fit: "Fit, 0 to 100", strategies_matched: "Strategies matched" }[field] ?? field.replaceAll("_", " "));
+
+function heading(result) {
+  $("#as-of").textContent = `Prices as of ${result.as_of}`;
+  const several = result.parts.length > 1;
+  return el("div", {},
+    el("h2", { textContent: result.strategy_name }),
+    el("p", { className: "note", textContent: `${result.matched} of ${result.universe_size} stocks matched. Sorted by ${label(result.rank_by)}, ${result.descending ? "highest" : "lowest"} first.` }),
+    several ? el("p", { className: "note", textContent: result.parts.map((p) => `${p.name}: ${p.matched}`).join(" · ") }) : null,
+    ...result.notes.map((n) => el("p", { className: "warn", textContent: n })),
+    result.stale ? el("p", { className: "warn", textContent: "Market data is unavailable right now. These figures come from the last copy." }) : null);
+}
+
+function table(result, asked) {
+  if (!result.rows.length) return el("p", { className: "empty", textContent: "No stock matched. Loosen a criterion and run it again." });
+  const columns = Object.keys(result.rows[0].metrics), several = result.parts.length > 1, plan = may("orders:plan"), test = may("backtests:run"), tick = plan || test;
+  const names = Object.fromEntries(result.parts.map((p) => [p.strategy_id, p.name]));
+  const boxes = [];
+  const rows = result.rows.map((r) => {
+    const box = el("input", { type: "checkbox", ariaLabel: `Choose ${r.symbol}` });
+    boxes.push([box, r]);
+    return el("tr", {}, tick ? el("td", {}, box) : null, el("td", { textContent: r.rank }), el("td", { textContent: r.symbol, title: r.name }), liveCell(r.symbol),
+      several ? el("td", { className: "left", textContent: r.matched_by.map((id) => names[id]).join(", ") }) : null,
+      ...columns.map((c) => el("td", { textContent: number(r.metrics[c]) })));
+  });
+  const heads = [...(tick ? [el("th", { textContent: "" })] : []), ...["#", "Stock"].map((t) => el("th", { textContent: t })), el("th", { className: "live", hidden: true, textContent: "Now, today" }), ...(several ? [el("th", { className: "left", textContent: "Matched by" })] : []),
+    ...columns.map((c) => el("th", { textContent: label(c), title: fields[c] ?? "" }))];
+  const view = el("div", {}, el("div", { className: "scroll" }, el("table", { className: tick ? "pick" : "" }, el("thead", {}, el("tr", {}, ...heads)), el("tbody", {}, ...rows))));
+  const ticked = () => boxes.filter(([b]) => b.checked).map(([, r]) => r);
+  if (test) view.append(testTicked(ticked, (symbols) => testStocks(asked, symbols), "Tick stocks to see how these settings worked on each of them in the past."));
+  if (may("advice:read")) {
+    const ask = el("button", { type: "button", className: "quiet", textContent: "Suggestions for these stocks" });
+    ask.onclick = () => busy(ask, async () => output(...adviceView(await api("POST", "/advice", { symbols: result.rows.slice(0, 50).map((r) => r.symbol) }), "Suggestions for these stocks")));
+    view.append(el("p", {}, ask));
+  }
+  if (plan) view.append(allocationForm(ticked, several));
+  return view;
+}
+
+// ---------- testing chosen stocks on the past ----------
+/** The settings of a screen as a test of chosen stocks. How to sort and how many to show do not matter for it. */
+const testStocks = (asked, symbols) => {
+  const { rank_by, limit, ...settings } = asked;
+  return api("POST", "/backtests/stocks", { ...settings, symbols });
+};
+
+function testTicked(ticked, run, note, name = "Test ticked stocks on the past") {
+  const button = el("button", { type: "button", className: "quiet", textContent: name });
+  const error = el("p", { className: "error", role: "alert" });
+  button.onclick = () => busy(button, async () => {
+    error.textContent = "";
+    const symbols = ticked().map((r) => r.symbol);
+    try {
+      if (!symbols.length) throw new Error("Tick at least one stock first.");
+      if (symbols.length > 20) throw new Error("At most 20 stocks in one test.");
+      output(...stockTestView(await run(symbols)));
+    } catch (x) { error.textContent = x.message; }
+  });
+  return el("div", {}, el("p", {}, button), el("p", { className: "note", textContent: note }), error);
+}
+
+const months = (n) => (n === 1 ? "1\u00a0month" : `${n}\u00a0months`);
+
+function stockTestView(t) {
+  const main = t.horizons.find((h) => h.months === t.main_months), one = t.stocks.length === 1;
+  const names = t.stocks.map((s) => s.symbol).join(", ");
+  return [
+    el("h2", { textContent: `${t.strategy_name}, tested on ${names}` }),
+    el("p", {}, el("strong", { textContent: t.reading })),
+    main.matches ? el("p", { textContent: `It matched at ${main.matches} month ends that are at least ${months(t.main_months)} ago. In the ${months(t.main_months)} after them, ${one ? "the stock" : "the stocks"} returned ${signed(main.average_pct)} on average. Usually, ${one ? "it" : "they"} returned ${signed(main.usual_pct)} in ${months(t.main_months)}.` }) : null,
+    main.luck_pct == null ? null : el("p", { textContent: `Luck check: the same pattern of purchases was moved to all other months. In ${number(main.luck_pct)}% of the positions the difference was at least as large.` }),
+    ...t.not_tested.map((x) => el("p", { className: "warn", textContent: `${x.symbol} was not tested: ${x.reason}.` })),
+    one ? priceChart(t) : null,
+    el("h3", { textContent: "What followed the matches" }),
+    grid(["After", "Matches", "Separate occasions", "Return after a match", "Usual return", "Average of all stocks, same months", "Ended with a gain", "Luck check"],
+      t.horizons.map((h) => [months(h.months), h.matches, h.separate, signed(h.average_pct), signed(h.usual_pct), signed(h.market_pct), h.gained_pct == null ? null : `${h.gained_pct}%`, h.luck_pct == null ? null : `${number(h.luck_pct)}%`])),
+    el("h3", { textContent: "In the stock only while it matched, or all the time" }),
+    grid(["Stock", "Months invested", "Return by the rule", "Return if held", "Worst fall by the rule", "Worst fall if held", `Matches`, `${months(t.main_months)} after a match`, `Usual ${months(t.main_months)}`],
+      t.stocks.map((s) => [s.symbol, `${s.months_invested} of ${s.months_tested}`, signed(s.rule_total_pct), signed(s.hold_total_pct), signed(s.rule_worst_fall_pct), signed(s.hold_worst_fall_pct), s.matches, signed(s.average_pct), signed(s.usual_pct)])),
+    el("p", { className: "note", textContent: `Decided once a month, from ${t.first} to ${t.last}. Costs of ${number(t.cost_pct)}% for buying and selling are taken off. Money that is not in the stock earns nothing here.` }),
+    t.occasions.length ? el("details", {}, el("summary", { textContent: `All ${t.occasions.length} matches` }),
+      grid(["Date", "Stock", "Price", "1 month later", "3 months later", "6 months later"], t.occasions.map((o) => [o.date, o.symbol, `₹${number(o.price)}`, ...["1", "3", "6"].map((h) => signed(o.after[h]))]))) : null,
+    el("ul", {}, ...t.caveats.map((c) => el("li", { className: "note", textContent: c }))),
+  ].filter(Boolean);
+}
+
+/** The price at each month end, with a dot where the strategy matched. */
+function priceChart(t) {
+  const W = 860, H = 260, left = 64, right = 12, top = 14, bottom = 30, p = t.prices;
+  if (p.length < 2) return null;
+  const svg = (tag, attributes, ...children) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
+    node.append(...children);
+    return node;
+  };
+  const values = p.map((d) => d.close), low = Math.min(...values), high = Math.max(...values), span = high - low || 1;
+  const x = (i) => left + (i / (p.length - 1)) * (W - left - right), y = (v) => top + (1 - (v - low) / span) * (H - top - bottom);
+  const label = (v, at, anchor, height) => svg("text", { x: at, y: height, "text-anchor": anchor }, v);
+  const lines = [low, (low + high) / 2, high].flatMap((v) => [svg("line", { class: "grid", x1: left, x2: W - right, y1: y(v), y2: y(v) }), label(`₹${Math.round(v).toLocaleString("en-IN")}`, left - 8, "end", y(v) + 4)]);
+  const dots = p.flatMap((d, i) => (d.matched ? [svg("circle", { class: "match", cx: x(i), cy: y(d.close), r: 5.5 }, svg("title", {}, `${d.date}: ₹${number(d.close)}, matched`))] : []));
+  const middle = Math.floor((p.length - 1) / 2);
+  return el("figure", { className: "chart" }, el("div", { className: "scroll" },
+    svg("svg", { class: "price-chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Price of ${t.stocks[0].symbol} at ${p.length} month ends, with ${dots.length} matches marked` },
+      ...lines, svg("polyline", { class: "price", points: p.map((d, i) => `${x(i).toFixed(1)},${y(d.close).toFixed(1)}`).join(" ") }), ...dots,
+      label(p[0].date, x(0), "start", H - 8), label(p[middle].date, x(middle), "middle", H - 8), label(p.at(-1).date, x(p.length - 1), "end", H - 8))),
+    el("figcaption", { className: "note", textContent: "Price at each month end. A dot marks a month end on which the strategy matched." }));
+}
+
+// ---------- live prices ----------
+const liveCell = (symbol) => { const c = el("td", { className: "live", hidden: true }); c.dataset.symbol = symbol; return c; };
+
+/** Fills the live cells on the page. Without fresh prices they stay hidden, so an old price never looks live. */
+async function refreshLive() {
+  const cells = [...document.querySelectorAll("#output .live")];
+  if (document.hidden || $("#app").hidden || !cells.length) return;
+  let quotes;
+  try { quotes = new Map((await api("GET", "/quotes")).map((q) => [q.symbol, q])); } catch { quotes = new Map(); }
+  const any = cells.some((c) => quotes.has(c.dataset.symbol));
+  for (const c of cells) {
+    c.hidden = !any;
+    if (!c.dataset.symbol) continue;
+    const q = quotes.get(c.dataset.symbol), change = q && (q.price / q.previous_close - 1) * 100;
+    c.textContent = q ? `${number(q.price)} (${change > 0 ? "+" : ""}${number(change)}%)` : "–";
+    c.title = q ? `at ${new Date(q.at).toLocaleTimeString("en-IN")}` : "";
+  }
+}
+setInterval(refreshLive, 30_000);
+
+// ---------- suggestions ----------
+const signed = (v) => (v == null ? "–" : `${v > 0 ? "+" : ""}${number(v)}%`);
+
+/** Asks for an explanation and shows it below the button. The suggestion itself stays as the rules made it. */
+function explainer(r) {
+  if (!me.language_model) return null;
+  const button = el("button", { type: "button", className: "quiet", textContent: "Explain in plain words" });
+  const place = el("div", { className: "explained" });
+  button.onclick = () => busy(button, async () => {
+    place.replaceChildren(el("p", { className: "note", textContent: "Reading the facts…" }));
+    try {
+      const { job_id } = await api("POST", "/advice/explain", { symbol: r.symbol }, { "idempotency-key": crypto.randomUUID() });
+      place.replaceChildren(...explanation(await finished(job_id)));
+    } catch (x) { place.replaceChildren(el("p", { className: "error", role: "alert", textContent: x.message })); }
+  });
+  return el("div", {}, button, place);
+}
+
+function explanation(job) {
+  const a = job.result, t = a?.text;
+  if (!t) return [el("p", { className: "warn", textContent: a?.reason ?? `No explanation this time (${a.fallbacks.join("; ")}). The reasons of the rules above still count.` })];
+  return [el("p", { textContent: t.summary }),
+    el("dl", {}, ...[["Speaks most for it", t.strongest_for], ["Speaks most against it", t.strongest_against], ["What the rules may misjudge (general knowledge of the model, not checked)", t.blind_spot]]
+      .flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })])),
+    el("h4", { textContent: "Look up before you decide" }), el("ul", {}, ...t.check_first.map((c) => el("li", { textContent: c }))),
+    el("p", { className: "note", textContent: a.disclaimer })];
+}
+
+/** Waits for a job of the agents. `progress` is called while it runs. */
+async function finished(job_id, progress = () => {}) {
+  for (let i = 0; i < 300; i++) {
+    const job = await api("GET", `/research/${job_id}`);
+    if (!["queued", "running"].includes(job.status)) return job;
+    progress(job);
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error("The agents did not finish in time. Try again.");
+}
+
+function reasons(r) {
+  const list = (title, items) => (items.length ? el("div", {}, el("h4", { textContent: title }), el("ul", {}, ...items.map((t) => el("li", { textContent: t })))) : null);
+  return el("div", { className: "reasons" }, list("For", r.for), list("Against", r.against),
+    r.not_known.length ? el("p", { className: "note", textContent: `Not judged, because the figures are missing: ${r.not_known.join(", ")}.` }) : null,
+    r.news.length ? el("div", {}, el("h4", { textContent: "Headlines" }), el("ul", {}, ...r.news.map((n) => el("li", {},
+      el("a", { href: n.url, target: "_blank", rel: "noopener noreferrer", textContent: n.title }), ` (${[new Date(n.published).toLocaleDateString("en-IN"), n.source, n.kind].filter(Boolean).join(", ")})`, n.flag ? el("strong", { className: "flag", textContent: " Read this" }) : null)))) : null,
+    explainer(r));
+}
+
+const testRules = (symbols) => api("POST", "/advice/backtest/stocks", { symbols });
+
+function adviceView(a, title) {
+  const boxes = [];
+  const articles = a.rows.map((r) => {
+    const box = el("input", { type: "checkbox", ariaLabel: `Choose ${r.symbol}` });
+    boxes.push([box, r]);
+    return el("article", { className: "stock" },
+      el("h3", {}, el("label", { className: "pickone" }, r.held ? null : box, `${r.symbol}: ${r.suggestion}`)),
+      el("p", { className: "note", textContent: `${r.name}, ₹${number(r.price)}${r.live ? " now" : ` on ${a.as_of}`}. Balance of the rules: ${r.score} on a scale from −100 to 100.` }), reasons(r));
+  });
+  const test = el("button", { type: "button", className: "quiet", textContent: "Check these rules on the past" });
+  test.onclick = () => busy(test, async () => output(...backtestView(await api("POST", "/advice/backtest"))));
+  return [el("h2", { textContent: title }), ...a.notes.map((n) => el("p", { className: "warn", textContent: n })), el("p", {}, test),
+    ...(articles.length ? articles : [el("p", { className: "empty", textContent: "No stock to judge." })]),
+    articles.length ? testTicked(() => boxes.filter(([b]) => b.checked).map(([, r]) => r), testRules, "Tick stocks to see how the price rules behind these suggestions worked on them in the past. Accounts and headlines cannot be tested.") : null,
+    articles.length ? allocationForm(() => boxes.filter(([b]) => b.checked).map(([, r]) => ({ symbol: r.symbol, metrics: {} })), false) : null].filter(Boolean);
+}
+
+/** Everything you hold, with the ways out: a sale, or a stop-loss. */
+function holdingsView(a) {
+  if (!a.rows.length) return [el("h2", { textContent: "Holdings" }), el("p", { className: "empty", textContent: "No holdings with known prices. Run scripts/sync.sh, and add your stocks to data/universe.csv." })];
+  const error = el("p", { className: "error", role: "alert" });
+  const lines = a.rows.map((r) => ({ r,
+    sell: el("input", { type: "number", min: 0, max: r.held.quantity, step: 1, value: 0, ariaLabel: `Shares of ${r.symbol} to sell` }),
+    stop: el("input", { type: "checkbox", ariaLabel: `Stop-loss for ${r.symbol}` }),
+    distance: el("input", { type: "number", min: 1, max: 50, step: 0.5, value: r.stop_pct ?? 10, ariaLabel: `Stop-loss of ${r.symbol}, percent below the price` }) }));
+  const send = (kind, label, make) => {
+    const button = el("button", { type: "button", textContent: label }), keys = {};
+    button.onclick = () => busy(button, async () => {
+      error.textContent = "";
+      try {
+        const chosen = make();
+        if (!chosen.length) throw new Error(kind === "sell" ? "Enter the number of shares to sell." : "Tick a stop-loss first.");
+        const wish = JSON.stringify(chosen); // the same wish sent twice is one plan, a changed one is new
+        const p = await api("POST", "/order-plans", { kind, lines: chosen, price_buffer_pct: kind === "stop" ? 2 : 0.5 }, { "idempotency-key": (keys[wish] ??= crypto.randomUUID()) });
+        output(...ordersView(await api("GET", "/order-plans"), p.id));
+      } catch (x) { error.textContent = x.message; }
+    });
+    return button;
+  };
+  return [el("h2", { textContent: "Holdings" }), ...a.notes.map((n) => el("p", { className: "warn", textContent: n })),
+    el("div", { className: "scroll" }, el("table", { className: "text holdings" },
+      el("thead", {}, el("tr", {}, ...["Stock", "Shares", "Paid", "Price", "Gain", "Of all", "Suggestion", "Sell shares", "Stop-loss, % below"].map((t) => el("th", { textContent: t })))),
+      el("tbody", {}, ...lines.map(({ r, sell, stop, distance }) => el("tr", {}, el("td", { textContent: r.symbol, title: r.name }), el("td", { textContent: number(r.held.quantity) }),
+        el("td", { textContent: `₹${number(r.held.average_price)}` }), el("td", { textContent: `₹${number(r.price)}` }), el("td", { textContent: signed(r.held.gain_pct) }),
+        el("td", { textContent: `${number(r.held.share_pct)}%` }), el("td", { textContent: r.suggestion }), el("td", {}, sell), el("td", {}, el("span", { className: "stop" }, stop, distance))))))),
+    el("div", { className: "actions" },
+      send("sell", "Send sale to order desk", () => lines.filter((l) => Number(l.sell.value) > 0).map((l) => ({ symbol: l.r.symbol, quantity: Number(l.sell.value) }))),
+      send("stop", "Send stop-losses to order desk", () => lines.filter((l) => l.stop.checked).map((l) => ({ symbol: l.r.symbol, quantity: Math.floor(l.r.held.quantity), stop_pct: Number(l.distance.value) })))),
+    error,
+    testTicked(() => a.rows.slice(0, 20), testRules, a.rows.length > 20 ? "Tests the price rules on the first 20 of your holdings." : "Tests the price rules behind these suggestions on all your holdings.", "Test my holdings on the past"),
+    el("p", { className: "note", textContent: "Nothing is sold yet. The order desk on your computer shows the plan again and asks you to confirm. The proposed stop-loss distance is three average daily ranges, between 5% and 20%." }),
+    el("h2", { textContent: "Why" }), ...a.rows.map((r) => el("article", { className: "stock" }, el("h3", { textContent: `${r.symbol}: ${r.suggestion}` }), reasons(r)))];
+}
+
+// ---------- allocation and order plans ----------
+function allocationForm(chosen, several) {
+  const amount = el("input", { type: "number", min: 1, step: "any", required: true, placeholder: "50000" });
+  const method = el("select", {}, new Option("the same amount for each", "equal"), new Option("more for calmer stocks", "calm"), ...(several ? [new Option("more for a better fit", "fit")] : []));
+  const share = el("input", { type: "number", min: 1, max: 100, value: 25, required: true });
+  const buffer = el("input", { type: "number", min: 0, max: 5, step: 0.1, value: 0.5, required: true });
+  const result = el("div");
+  const form = el("form", { className: "allocate" }, el("h2", { textContent: "Prepare orders" }),
+    el("p", { className: "note", textContent: "Tick stocks in the table, then divide an amount over them. This is arithmetic by the rule you choose." }),
+    el("div", { className: "row" }, el("label", {}, "Amount, ₹ ", amount), el("label", {}, "Divide by ", method), el("label", {}, "Most for one stock, % ", share), el("label", {}, "Limit above the price, % ", buffer)),
+    el("button", { textContent: "Suggest allocation" }), result);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    busy(e.submitter, async () => {
+      result.replaceChildren();
+      try {
+        if (!chosen().length) throw new Error("Tick at least one stock in the table first.");
+        const a = await api("POST", "/allocations", { picks: chosen().map((r) => ({ symbol: r.symbol, fit: r.metrics.fit ?? null })),
+          amount: Number(amount.value), method: method.value, max_share_pct: Number(share.value), price_buffer_pct: Number(buffer.value) });
+        result.replaceChildren(allocationView(a, Number(buffer.value)));
+      } catch (x) { result.replaceChildren(el("p", { className: "error", role: "alert", textContent: x.message })); }
+    });
+  };
+  return form;
+}
+
+function allocationView(a, buffer) {
+  const inputs = a.lines.map((l) => [el("input", { type: "number", min: 0, step: 1, value: l.quantity, ariaLabel: `Shares of ${l.symbol}` }), l]);
+  const values = a.lines.map(() => el("td")), total = el("p"), error = el("p", { className: "error", role: "alert" });
+  const update = () => {
+    let sum = 0;
+    inputs.forEach(([i, l], n) => { const v = Number(i.value) * l.limit_price; sum += v; values[n].textContent = `₹${number(v)}`; });
+    total.textContent = `At most ₹${number(sum)} of ₹${number(a.amount)}. Limits: ₹${number(Number(a.limits.order))} per order, ₹${number(Number(a.limits.plan))} per plan.`;
+  };
+  inputs.forEach(([i]) => (i.oninput = update));
+  const send = el("button", { type: "button", textContent: "Send to order desk" });
+  const key = crypto.randomUUID(); // one plan per suggestion, however often the button is pressed
+  send.onclick = () => busy(send, async () => {
+    error.textContent = "";
+    try {
+      const lines = inputs.filter(([i]) => Number(i.value) > 0).map(([i, l]) => ({ symbol: l.symbol, quantity: Number(i.value) }));
+      if (!lines.length) throw new Error("Enter at least one share.");
+      const p = await api("POST", "/order-plans", { lines, price_buffer_pct: buffer }, { "idempotency-key": key });
+      output(...ordersView(await api("GET", "/order-plans"), p.id));
+    } catch (x) { error.textContent = x.message; }
+  });
+  update();
+  return el("div", {},
+    el("div", { className: "scroll" }, el("table", { className: "text" }, el("thead", {}, el("tr", {}, ...["Stock", "Price", "Limit price", "Shares", "At most", "Note"].map((t) => el("th", { textContent: t })))),
+      el("tbody", {}, ...inputs.map(([i, l], n) => el("tr", {}, el("td", { textContent: l.symbol, title: l.name }), el("td", { textContent: `₹${number(l.last_close)}` }),
+        el("td", { textContent: `₹${number(l.limit_price)}` }), el("td", {}, i), values[n], el("td", { className: "note", textContent: l.note })))))),
+    total, ...a.notes.map((n) => el("p", { className: "warn", textContent: n })), send,
+    el("p", { className: "note", textContent: "Nothing is ordered yet. The order desk on your computer shows the plan again and asks you to confirm." }), error);
+}
+
+function ordersView(plans, fresh) {
+  const views = plans.map((p) => {
+    const cancel = el("button", { className: "quiet", textContent: "Cancel plan" });
+    cancel.onclick = () => busy(cancel, async () => { await api("POST", `/order-plans/${p.id}/cancel`); output(...ordersView(await api("GET", "/order-plans"))); });
+    return el("article", { className: "stock" },
+      el("h3", { textContent: `${new Date(p.created_at).toLocaleString("en-IN")}: ${{ waiting: "waiting for the order desk", claimed: "used", cancelled: "cancelled", expired: "expired" }[p.status]}` }),
+      el("p", { className: "note", textContent: { buy: `Buy for at most ₹${number(p.total)}`, sell: `Sell for at least ₹${number(p.total)}`, stop: "Stop-losses" }[p.kind] + `, prices of ${p.as_of}` }),
+      grid(["Stock", "Shares", ...(p.kind === "stop" ? ["Trigger"] : []), "Limit", "State", "Number", "Message"], p.lines.map((l) => [l.symbol, l.quantity,
+        ...(p.kind === "stop" ? [`₹${number(Number(l.trigger_price))}`] : []), `₹${number(Number(l.limit_price))}`, l.state, l.order_id, l.message])),
+      p.status === "waiting" ? cancel : null);
+  });
+  return [el("h2", { textContent: "Order plans" }),
+    fresh ? el("p", {}, "The plan is ready. Start the order desk in a terminal with ", el("code", { textContent: "scripts/desk.sh" }), ", review it there and confirm.") : null,
+    ...(views.length ? views : [el("p", { className: "empty", textContent: "No plans yet. Tick stocks in a result to buy, or open Holdings to sell." })])];
+}
+
+function backtestView(b) {
+  const pct = (v) => (v == null ? "–" : `${v > 0 ? "+" : ""}${number(v)}%`);
+  return [
+    el("h2", { textContent: `Backtest: ${b.strategy_name}` }),
+    el("p", {}, el("strong", { textContent: b.reading })),
+    el("p", { textContent: `Over ${b.months} months, the screen found stocks in ${b.months_with_picks}. Its picks returned ${pct(b.average_monthly_excess_pct)} a month against the universe after costs, and were ahead in ${b.months_ahead_pct ?? "–"}% of those months (t = ${b.t_statistic ?? "–"}).` }),
+    el("ul", {}, ...b.caveats.map((c) => el("li", { className: "note", textContent: c }))),
+    el("div", { className: "scroll" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["Bought on", "Picks", "Picks return", "Universe return"].map((t) => el("th", { textContent: t })))),
+      el("tbody", {}, ...b.periods.toReversed().map((p) => el("tr", {},
+        ...[p.date, p.picks, pct(p.picks_return), pct(p.universe_return)].map((t) => el("td", { textContent: t }))))))),
+  ];
+}
+
+function answerView(job) {
+  const a = job.result;
+  if (job.status !== "done") return [el("p", { className: "warn", textContent: a?.reason ?? "The question could not be answered." })];
+  $("#as-of").textContent = `Prices as of ${a.screen.as_of}`;
+  return [
+    el("h2", { textContent: a.screen.strategy_name }),
+    el("p", { className: "note", textContent: `Asked: ${job.question}` }),
+    el("p", { textContent: a.summary }),
+    el("p", { className: "note", textContent: a.why_this_strategy }),
+    a.extra_conditions.length ? el("p", { className: "note", textContent: "Extra criteria: " + a.extra_conditions.map((c) => `${c.field} ${c.op} ${c.other ?? c.value ?? `${c.low} and ${c.high}`}`).join(", ") }) : null,
+    ...a.stocks.map((s) => el("article", { className: "stock" },
+      el("h3", { textContent: `${s.rank}. ${s.symbol} ` }, s.already_held ? el("span", { className: "held", textContent: "already in your holdings" }) : null),
+      s.suggestion ? el("p", {}, el("strong", { textContent: s.suggestion.suggestion }), ` (${s.suggestion.score} on a scale from −100 to 100)`) : null,
+      el("p", { textContent: s.why_listed }),
+      el("p", { className: "risk", textContent: s.watch_out }))),
+    a.fallbacks.length ? el("p", { className: "note", textContent: `Written without the language model (${a.fallbacks.join("; ")}).` }) : null,
+    el("p", { className: "note", textContent: a.disclaimer }),
+  ].filter(Boolean);
+}
+
+const trail = (job) => el("ul", { className: "trail" }, ...job.messages.map((m) => el("li", { textContent: `${m.sender} → ${m.recipient}: ${m.kind}` })));
+
+/** Sends a question. If the connection breaks, it is sent again with the same key, and the server
+ *  recognises it: one click never pays for two answers. */
+async function sendQuestion(question) {
+  const key = { "idempotency-key": crypto.randomUUID() };
+  for (let attempt = 1; ; attempt++) {
+    try { return await api("POST", "/research", { question }, key); }
+    catch (e) {
+      if (attempt === 3 || (e.status && e.status < 500)) throw e;
+      await new Promise((r) => setTimeout(r, attempt * 1000));
+    }
+  }
+}
+
+function grid(columns, rows) {
+  return el("div", { className: "scroll" }, el("table", { className: "text" },
+    el("thead", {}, el("tr", {}, ...columns.map((c) => el("th", { textContent: c })))),
+    el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", { textContent: c ?? "–" })))))));
+}
+
+function systemView({ plugins, llm }) {
+  const a = llm.answers, share = (n) => (a.questions ? `${n} of ${a.questions}` : "–");
+  return [
+    el("h2", { textContent: "Plug-ins" }),
+    el("p", { className: "note", textContent: "Files in the plugins folder. Changes are picked up within about ten seconds." }),
+    grid(["File", "State", "Provides", "Notes"], plugins.map((p) =>
+      [p.file, p.state, p.provides.join(", "), [...p.problems, ...p.warnings].join("; ") || "–"])),
+    el("h2", { textContent: `Agents, last ${llm.days} days` }),
+    grid(["Questions", "Answered", "Refused", "Failed", "Used a fallback", "Text rejected by critic", "95% done within"],
+      [[a.questions, a.answered, a.refused, a.failed, share(a.answered_with_fallback), share(a.text_rejected_by_critic),
+        a.p95_seconds == null ? null : `${number(a.p95_seconds)} s`]]),
+    el("h2", { textContent: "Language model calls" }),
+    el("p", { className: llm.provider === "claude-plan" && !llm.claude_connected ? "warn" : "note", textContent: {
+      stub: "Switched off. Everything runs with the fallbacks.",
+      "claude-plan": llm.claude_connected ? `Your Claude subscription is connected. ${llm.claude_calls_today} of ${llm.claude_calls_per_day} calls used today.` : "Your Claude subscription is not connected. Start scripts/claude.sh on this computer.",
+    }[llm.provider] ?? `Billed for each call. $${llm.spent_today_usd.toFixed(4)} spent today.` }),
+    llm.calls.length
+      ? grid(["Agent", "Model", "Prompt version", "Questions", "Answered from memory", "Failed", "Tokens in", "Tokens out", "Cost", "95% within"],
+        llm.calls.map((c) => [c.agent, c.model, c.prompt_version, c.calls, c.remembered, c.failed, number(c.input_tokens), number(c.output_tokens),
+          llm.provider === "claude-plan" ? "subscription" : `$${c.cost_usd.toFixed(4)}`, `${number(c.p95_ms / 1000)} s`]))
+      : el("p", { className: "empty", textContent: "No calls yet." }),
+  ];
+}
+
+// ---------- events ----------
+$("#login-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const error = e.target.querySelector(".error");
+  error.textContent = "";
+  try { await api("POST", "/login", Object.fromEntries(new FormData(e.target))); e.target.reset(); await load(); }
+  catch (x) { error.textContent = x.message; }
+};
+$("#logout").onclick = async () => { await api("POST", "/logout"); show("login"); };
+$("#system").onclick = (e) => busy(e.target, async () => output(...systemView(await api("GET", "/system"))));
+$("#orders").onclick = (e) => busy(e.target, async () => output(...ordersView(await api("GET", "/order-plans"))));
+$("#holdings").onclick = (e) => busy(e.target, async () => output(...holdingsView(await api("POST", "/advice", { scope: "holdings" }))));
+$("#advice").onclick = (e) => busy(e.target, async () => output(...adviceView(await api("POST", "/advice", { scope: "best", min_turnover_cr: Number($("#turnover").value) }), "Best balance of the rules today")));
+$("#add-part").onclick = () => addPart();
+$("#add-rule").onclick = addRule;
+$("#screen").onsubmit = (e) => {
+  e.preventDefault();
+  busy(e.submitter, async () => {
+    const body = readForm();
+    if ($("#rank").value) body.rank_by = $("#rank").value;
+    const result = await api("POST", "/screens", body);
+    output(heading(result), table(result, body));
+  });
+};
+$("#backtest").onclick = (e) => busy(e.target, async () => {
+  if (!$("#screen").reportValidity()) return;
+  output(el("p", { className: "empty", textContent: "Testing the screen on every past month…" }));
+  output(...backtestView(await api("POST", "/backtests", readForm())));
+});
+$("#test-one").onclick = (e) => busy(e.target, async () => {
+  const symbol = $("#one-stock").value.trim().toUpperCase();
+  if (!symbol) throw new Error("Enter the symbol of a stock, for example INFY.");
+  if (!$("#screen").reportValidity()) return;
+  output(el("p", { className: "empty", textContent: `Testing these settings on every past month of ${symbol}…` }));
+  output(...stockTestView(await testStocks(readForm(), [symbol])));
+});
+$("#one-stock").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#test-one").click(); } };
+$("#save").onclick = (e) => busy(e.target, async () => {
+  if (!$("#screen").reportValidity()) return;
+  const form = readForm(), strategyParts = [{ strategy_id: form.strategy_id, params: form.params, weight: form.weight }, ...form.more];
+  if (byId(form.strategy_id).custom) throw new Error("This strategy is saved already. Start from a strategy that comes from a file.");
+  const name = prompt("Name of the new strategy");
+  if (!name) return;
+  const body = { name, parts: strategyParts, need: form.need ?? 1, rules: form.extra_rules };
+  if ($("#rank").value) body.rank_by = $("#rank").value;
+  const { id } = await api("POST", "/custom-strategies", body);
+  $("#rules").replaceChildren();
+  await load(id);
+  output(el("p", { textContent: `Saved “${name}” with its strategies, settings and criteria. It is now in the strategy list.` }));
+});
+$("#delete").onclick = (e) => busy(e.target, async () => {
+  const s = byId(parts()[0].querySelector(".strategy").value);
+  if (!confirm(`Delete the strategy “${s.name}”?`)) return;
+  await api("DELETE", `/custom-strategies/${s.id}`);
+  await load();
+});
+$("#ask").onsubmit = (e) => {
+  e.preventDefault();
+  busy(e.submitter, async () => {
+    const { job_id } = await sendQuestion($("#question").value);
+    const job = await finished(job_id, (now) => output(el("p", { className: "empty", textContent: "The agents are working…" }), trail(now)));
+    output(...answerView(job), el("h2", { textContent: "Agent messages" }), trail(job));
+  });
+};
+
+load().catch(() => show("login"));
+```
+
+
+**`scout/gateway/static/style.css`**
+
+```css
+:root {
+  --ink: #17211f; --soft: #55645f; --line: #d5ddd9; --ground: #f4f7f5; --panel: #fff;
+  --accent: #0b6b57; --warn: #8a4b00; --bad: #a32020;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --ink: #e6edea; --soft: #9db0a9; --line: #33423d; --ground: #101715; --panel: #18211e;
+    --accent: #5cc7ae; --warn: #e2a65a; --bad: #f08a8a; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1rem; padding: .9rem 1.5rem; border-bottom: 1px solid var(--line); }
+h1 { font-size: 1.25rem; margin: 0; }
+a { color: var(--accent); }
+h2 { font-size: 1.05rem; margin: 0 0 .6rem; }
+#as-of { margin: 0; color: var(--soft); flex: 1; }
+#app { display: grid; grid-template-columns: minmax(18rem, 23rem) minmax(0, 1fr); align-items: start; }
+.controls { border-right: 1px solid var(--line); padding: 1.25rem 1.5rem 3rem; }
+.controls form + form { margin-top: 1.75rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
+#output { padding: 1.25rem 1.5rem 3rem; min-width: 0; }
+label { display: block; margin: .7rem 0; color: var(--soft); font-size: .92rem; }
+label small { display: block; }
+input, select, textarea { width: 100%; margin-top: .2rem; padding: .5rem .6rem; font: inherit; color: var(--ink);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 5px; }
+button { font: inherit; font-weight: 600; padding: .5rem .95rem; border: 1px solid var(--accent); border-radius: 5px;
+  background: var(--accent); color: var(--panel); cursor: pointer; }
+button.quiet { background: none; color: var(--accent); border-color: var(--line); }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+fieldset { border: 0; padding: 0; margin: 1rem 0; }
+legend { padding: 0; font-size: .92rem; color: var(--soft); }
+.rule { display: grid; grid-template-columns: 1fr 4.2rem 5.5rem 2.2rem; gap: .35rem; margin: .45rem 0; }
+.rule button { padding: 0; margin-top: .2rem; }
+.two { display: grid; grid-template-columns: 1fr 6rem; gap: .8rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.try-one { margin-top: 1rem; padding-top: .4rem; border-top: 1px solid var(--line); }
+#one-stock { text-transform: uppercase; }
+#one-stock::placeholder { text-transform: none; }
+.narrow { max-width: 21rem; margin: 4rem auto; padding: 0 1rem; }
+.part + .part { margin-top: .4rem; }
+.choice { display: flex; align-items: end; gap: .4rem; }
+.choice label { flex: 1; margin-bottom: .2rem; }
+.remove { padding: .5rem .8rem; }
+summary { cursor: pointer; color: var(--soft); font-size: .92rem; }
+.idea { margin: .3rem 0; }
+#add-part { margin: .6rem 0; }
+.allocate { margin-top: 1.75rem; padding-top: 1.25rem; border-top: 1px solid var(--line); }
+.allocate .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0 1rem; align-items: end; }
+.allocate td input { width: 6.5rem; margin: 0; }
+table input[type=checkbox] { width: 1.15rem; height: 1.15rem; margin: 0; }
+.pick th:nth-child(3), .pick td:nth-child(3), th.left, td.left { text-align: left; }
+td.left { white-space: normal; min-width: 13rem; font-size: .92rem; }
+.pickone { display: inline; font-size: 1rem; color: var(--ink); }
+.pickone input { width: 1.1rem; height: 1.1rem; margin: 0 .5rem 0 0; vertical-align: -.15rem; }
+.reasons h4 { margin: .7rem 0 .1rem; font-size: .92rem; color: var(--soft); font-weight: 600; }
+.reasons ul { margin: 0; padding-left: 1.2rem; }
+.reasons > div > button { margin-top: .8rem; }
+.explained:not(:empty) { margin: .8rem 0; padding: .7rem 1rem; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; }
+.explained dt { margin-top: .5rem; font-size: .92rem; font-weight: 600; color: var(--soft); }
+.explained dd { margin: 0; }
+.flag { color: var(--warn); }
+.chart { margin: 0; }
+.price-chart { display: block; width: 100%; min-width: 36rem; max-width: 54rem; height: auto; margin: 1rem 0 .3rem; }
+.price-chart .price { fill: none; stroke: var(--soft); stroke-width: 2; stroke-linejoin: round; }
+.price-chart .grid { stroke: var(--line); }
+.price-chart .match { fill: var(--accent); stroke: var(--ground); stroke-width: 2; }
+.price-chart text { fill: var(--soft); font-size: 13px; }
+.holdings td input[type=number] { width: 5.2rem; margin: 0; }
+.stop { display: flex; align-items: center; gap: .5rem; }
+#output > .actions { margin: 1rem 0; }
+.risk, .warn { color: var(--warn); }
+.error { color: var(--bad); }
+.empty, .note { color: var(--soft); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: .45rem .7rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+th { font-size: .82rem; font-weight: 600; color: var(--soft); vertical-align: bottom; white-space: normal; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+table.text { margin-bottom: 1.5rem; }
+table.text th, table.text td { text-align: left; white-space: normal; }
+.stock { padding: .9rem 0; border-bottom: 1px solid var(--line); max-width: 48rem; }
+.stock h3 { margin: 0 0 .25rem; font-size: 1rem; }
+.stock p { margin: .2rem 0; }
+.held { font-weight: 400; color: var(--accent); }
+.trail { padding: 0; list-style: none; color: var(--soft); font-size: .92rem; }
+@media (max-width: 800px) {
+  #app { grid-template-columns: minmax(0, 1fr); }
+  .controls { border-right: 0; border-bottom: 1px solid var(--line); }
+}
+```
+
+
+**`tests/unit/test_gateway_security.py`**
+
+```python
+import jwt
+import pytest
+from fakeredis import FakeAsyncRedis
+from redis.exceptions import ConnectionError
+
+from scout.gateway.security import allow, hash_password, issue_token, read_token, verify_password
+
+SECRET = "s" * 40
+
+
+def test_password_hash():
+    h = hash_password("correct horse battery")
+    assert verify_password("correct horse battery", h) and not verify_password("wrong", h)
+    assert "$" not in h and h != hash_password("correct horse battery")
+    assert not verify_password("x", "garbage")
+
+
+def test_token_round_trip_and_forgeries():
+    assert read_token(issue_token("a", SECRET, 5), SECRET) == "a"
+    assert read_token(issue_token("a", SECRET, -1), SECRET) is None  # expired
+    assert read_token(issue_token("a", "t" * 40, 5), SECRET) is None  # other key
+    unsigned = jwt.encode({"sub": "a", "aud": "stock-scout", "exp": 9_999_999_999}, "", algorithm="none")
+    assert read_token(unsigned, SECRET) is None
+
+
+async def test_rate_limit_counts_and_expires():
+    r = FakeAsyncRedis()
+    assert [await allow(r, "k", 2, 60, if_down=True) for _ in range(3)] == [True, True, False]
+    assert 0 < await r.ttl("rate:k:60") <= 60
+
+
+@pytest.mark.parametrize("if_down", [True, False])
+async def test_rate_limit_without_redis(if_down):
+    class Down:
+        def pipeline(self, **_):
+            raise ConnectionError
+
+    assert await allow(Down(), "k", 1, 60, if_down=if_down) is if_down
+```
+
+
+**`tests/unit/test_permissions.py`**
+
+```python
+import os
+
+import pytest
+
+os.environ |= {
+    "SCOUT_PASSWORD_HASH": "x",
+    "SESSION_SECRET": "s" * 40,
+    "INGEST_KEY": "k" * 30,
+    "DATABASE_URL": "postgresql://unused",
+    "DESK_KEY": "d" * 30,
+    "BRIDGE_KEY": "b" * 30,
+}
+
+from scout.gateway.app import P, api, app, bridge, desk, ingest  # noqa: E402
+from scout.gateway.permissions import ROLES  # noqa: E402
+
+# The whole policy in one place. A change to the permissions must change this table as well.
+EXPECTED = {
+    "GET /api/me": None,  # any signed-in person
+    "GET /api/strategies": P.SCREENS_RUN,
+    "GET /api/fields": P.SCREENS_RUN,
+    "POST /api/screens": P.SCREENS_RUN,
+    "POST /api/custom-strategies": P.STRATEGIES_WRITE,
+    "DELETE /api/custom-strategies/{strategy_id}": P.STRATEGIES_WRITE,
+    "POST /api/backtests": P.BACKTESTS_RUN,
+    "POST /api/backtests/stocks": P.BACKTESTS_RUN,
+    "POST /api/research": P.RESEARCH_ASK,
+    "GET /api/research/{job_id}": P.RESEARCH_ASK,
+    "GET /api/holdings": P.HOLDINGS_READ,
+    "GET /api/system": P.SYSTEM_READ,
+    "GET /api/quotes": P.SCREENS_RUN,
+    "POST /api/advice": P.ADVICE_READ,
+    "POST /api/advice/explain": P.ADVICE_READ,
+    "POST /api/advice/backtest": P.ADVICE_READ,
+    "POST /api/advice/backtest/stocks": P.ADVICE_READ,
+    "POST /api/allocations": P.ORDERS_PLAN,
+    "POST /api/order-plans": P.ORDERS_PLAN,
+    "GET /api/order-plans": P.ORDERS_PLAN,
+    "POST /api/order-plans/{plan_id}/cancel": P.ORDERS_PLAN,
+}
+
+
+def test_every_route_names_the_expected_permission():
+    found = {}
+    for r in api.routes:
+        needed = [d.dependency.permission for d in r.dependencies if hasattr(d.dependency, "permission")]
+        assert len(needed) <= 1
+        found[f"{next(iter(r.methods))} {r.path}"] = needed[0] if needed else None
+    assert found == EXPECTED
+
+
+def test_nothing_else_is_reachable():
+    known = {r.path for r in api.routes} | {r.path for r in ingest.routes} | {r.path for r in desk.routes}
+    known |= {r.path for r in bridge.routes}
+    known |= {"/", "/static/{name}", "/api/login", "/api/logout", "/healthz", "/readyz", "/metrics"}
+    assert {path for path in _paths(app.routes)} <= known
+
+
+def _paths(routes):
+    for r in routes:
+        inner = getattr(r, "routes", None) or getattr(getattr(r, "original_router", None), "routes", None)
+        if inner:
+            yield from _paths(inner)
+        else:
+            yield r.path
+
+
+@pytest.mark.parametrize(
+    ("role", "forbidden"),
+    [
+        (
+            "viewer",
+            {
+                P.RESEARCH_ASK,
+                P.ORDERS_PLAN,
+                P.ADVICE_READ,
+                P.HOLDINGS_READ,
+                P.SYSTEM_READ,
+                P.STRATEGIES_WRITE,
+                P.BACKTESTS_RUN,
+            },
+        ),
+        ("analyst", {P.ORDERS_PLAN, P.ADVICE_READ, P.HOLDINGS_READ, P.SYSTEM_READ, P.RESEARCH_READ_ALL}),
+        ("admin", set()),
+    ],
+)
+def test_roles(role, forbidden):
+    assert set(P) - ROLES[role] == forbidden | ({P.RESEARCH_READ_ALL} if role == "viewer" else set())
+```
+
+
+**`tests/integration/test_users.py`**
+
+```python
+"""Users against a real Postgres."""
+
+import asyncio
+
+import psycopg
+import pytest
+
+from scout.common.db import make_pool
+from scout.gateway import users as users_module
+from scout.gateway.users import Users
+
+pytestmark = pytest.mark.integration
+
+
+async def test_first_admin_and_quick_lockout(url, monkeypatch):
+    async with make_pool(url("gateway")) as pool:
+        users = Users(pool)
+        await asyncio.gather(*(users.ensure_first_admin("owner", "hash") for _ in range(4)))
+        await users.ensure_first_admin("intruder", "hash")  # somebody exists already
+        assert (await users.get("owner")).role == "admin" and await users.get("intruder") is None
+        with psycopg.connect(url("gateway")) as c:
+            c.execute("update users set disabled = true where username = 'owner'")
+        assert await users.get("owner")  # from the cache, for at most 30 seconds
+        monkeypatch.setattr(users_module, "CACHE_SECONDS", 0)
+        assert await users.get("owner") is None
+```
+
+
+## Test this step
+
+```bash test
+docker compose -f docker-compose.test.yml up -d --wait
+.venv/bin/python -m pytest -q tests/unit/test_gateway_security.py tests/unit/test_permissions.py
+.venv/bin/python -m pytest -q -m integration tests/integration/test_users.py
+```
+
+Expected: `10 passed` and then `1 passed`. One test compares every route with a list of permissions. A new route that forgets its permission fails here.
+
+## Try it alone
+
+```bash
+.venv/bin/python scripts/alone.py db
+.venv/bin/python scripts/alone.py gateway
+```
+
+It prints an address and a password that is valid until you stop it. Then, in another terminal:
+
+```bash
+curl -s -w " %{http_code}\n" localhost:8005/api/strategies        # {"detail":"please sign in"} 401
+```
+
+Open <http://127.0.0.1:8005> and sign in. If market data (with `load`) and the screener from step 7 run too, you can use the whole page. Press **+ Add strategy** and run a combination, then try **Suggestions** and **Holdings**. Without them, the page tells you which service is unavailable.
+
+**Experiment:** enter a wrong password six times. The sixth attempt is refused for a minute.
+
+## If it fails
+
+| You see | Do this |
+|---|---|
+| The page is blank or has no style | A file in `static/` is missing or has another name |
+| Sign-in says that it is not available | Redis is not running. Without it, sign-in is refused for safety |
+
+## Done
+
+```bash
+git add . && git commit -m "Step 10: gateway and page"
+```
