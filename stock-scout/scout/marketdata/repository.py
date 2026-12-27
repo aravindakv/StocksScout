@@ -34,7 +34,8 @@ async def upsert_instruments(pool: Pool, items: list[Instrument]) -> None:
 async def sync_state(pool: Pool) -> list[dict[str, Any]]:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            """select i.symbol, i.name, i.instrument_token, max(c.date) as last_date, count(c.date) as candles
+            """select i.symbol, i.name, i.instrument_token, max(c.date) as last_date, count(c.date) as candles,
+                 (select max(m.at) from minutes m where m.symbol = i.symbol and not m.live) as last_minute
                from instruments i left join candles c using (symbol)
                where i.active group by i.symbol, i.name, i.instrument_token order by i.symbol"""
         )

@@ -4,7 +4,7 @@ from datetime import date as Date
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from scout.common.extra_fields import ACCOUNT_FIELDS
 
@@ -32,6 +32,20 @@ class CandleBatch(Strict):
     candles: list[tuple[Date, float, float, float, float, int]] = Field(min_length=1, max_length=12_000)
 
 
+class MinuteBatch(Strict):
+    """Prices in steps of five minutes, as [start, open, high, low, close, volume], oldest first. They
+    replace everything that is stored for the days `first` to `last`."""
+
+    symbol: Symbol
+    first: Date
+    last: Date
+    complete: bool = Field(default=True, description="false while the last day is still trading")
+    bars: list[tuple[AwareDatetime, float, float, float, float, int]] = Field(min_length=1, max_length=2000)
+
+
+ChartRange = Literal["1d", "5d", "1m", "6m", "1y", "5y", "all"]
+
+
 class Holding(Strict):
     symbol: Symbol
     quantity: float
@@ -47,6 +61,9 @@ class Quote(Strict):
     previous_close: float = Field(gt=0)
     open: float | None = Field(default=None, gt=0)
     at: datetime
+    trading: bool = Field(
+        default=False, description="prices move, so this one belongs into the graph of today"
+    )
 
 
 class Accounts(Strict):

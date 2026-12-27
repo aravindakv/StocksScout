@@ -238,7 +238,8 @@ async def upsert_instruments(pool: Pool, items: list[Instrument]) -> None:
 async def sync_state(pool: Pool) -> list[dict[str, Any]]:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            """select i.symbol, i.name, i.instrument_token, max(c.date) as last_date, count(c.date) as candles
+            """select i.symbol, i.name, i.instrument_token, max(c.date) as last_date, count(c.date) as candles,
+                 (select max(m.at) from minutes m where m.symbol = i.symbol and not m.live) as last_minute
                from instruments i left join candles c using (symbol)
                where i.active group by i.symbol, i.name, i.instrument_token order by i.symbol"""
         )
@@ -385,9 +386,11 @@ from scout.common.config import CommonSettings
 from scout.common.contracts import (
     Accounts,
     CandleBatch,
+    ChartRange,
     HeadlineLabel,
     Holding,
     Instrument,
+    MinuteBatch,
     NewsItem,
     Quote,
     Symbol,
@@ -395,8 +398,8 @@ from scout.common.contracts import (
 from scout.common.db import make_pool, ping
 from scout.common.plugins import PluginHost, watch
 from scout.common.service import create_app, require_internal
+from scout.marketdata import charts, today
 from scout.marketdata import repository as repo
-from scout.marketdata import today
 
 settings = CommonSettings()  # type: ignore[call-arg]
 pool = make_pool(settings.database_url)
@@ -438,6 +441,21 @@ async def put_candles(batch: CandleBatch) -> dict[str, Any]:
         raise HTTPException(404, f"{batch.symbol} is not in the universe") from None
 
 
+@api.put("/minutes")
+async def put_minutes(batch: MinuteBatch) -> dict[str, int]:
+    try:
+        return {"stored": await charts.put_minutes(pool, batch)}
+    except ForeignKeyViolation:
+        raise HTTPException(404, f"{batch.symbol} is not in the universe") from None
+
+
+@api.get("/chart/{symbol}")
+async def get_chart(symbol: Symbol, span: ChartRange = Query(default="1y", alias="range")) -> dict[str, Any]:
+    if (found := await charts.chart(pool, symbol, span)) is None:
+        raise HTTPException(404, f"{symbol} is not in your stock list")
+    return found
+
+
 @api.put("/features/{symbol}")
 async def rebuild_features(symbol: Symbol) -> dict[str, int]:
     return {"snapshots": await repo.rebuild(pool, symbol, plugins.current.scripts)}
@@ -467,6 +485,7 @@ async def get_holdings() -> list[dict[str, Any]]:
 # ---------- live prices, company accounts, news ----------
 @api.put("/quotes")
 async def put_quotes(items: list[Quote]) -> dict[str, int]:
+    await charts.add_live(pool, items)
     return {"stored": await today.put_quotes(pool, items)}
 
 
@@ -840,7 +859,7 @@ def run(argv: list[str], env: dict[str, str]) -> int:
 
 
 def load() -> None:
-    from scout_sdk.sample import demo_holdings, demo_universe
+    from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
 
     stocks = demo_universe(date.today(), 60)
     url = f"http://127.0.0.1:{PORTS['marketdata']}/v1"
@@ -850,6 +869,8 @@ def load() -> None:
         for s, _, _, rows in stocks:
             body = {"symbol": s, "mode": "replace", "candles": rows}
             c.put(f"{url}/candles", json=body).raise_for_status()
+            days = {"symbol": s, "first": rows[-5][0], "last": rows[-1][0], "bars": demo_minutes(rows)}
+            c.put(f"{url}/minutes", json=days).raise_for_status()
         c.put(f"{url}/holdings", json=demo_holdings(stocks)).raise_for_status()
     print(f"loaded {len(stocks)} invented stocks")
 

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stock Scout</title>
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/chart.js" defer></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -59,13 +60,20 @@
         <button type="button" id="save" class="quiet" data-needs="strategies:write">Save as strategy</button>
         <button type="button" id="delete" class="quiet" hidden>Delete</button>
       </div>
-      <div class="try-one" data-needs="backtests:run">
-        <label>Test these settings on one stock <input id="one-stock" maxlength="30" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="INFY"></label>
-        <button type="button" id="test-one" class="quiet">Test on the past</button>
+      <div class="try-one">
+        <label>One stock <input id="one-stock" maxlength="30" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="INFY"></label>
+        <div class="actions">
+          <button type="button" id="graph-one" class="quiet">Graph</button>
+          <button type="button" id="test-one" class="quiet" data-needs="backtests:run">Test these settings on it</button>
+        </div>
       </div>
     </form>
   </section>
   <section id="output" aria-live="polite"><p class="empty">Ask a question or run a screen. Results appear here.</p></section>
 </main>
+<dialog id="graph-box" aria-labelledby="graph-title">
+  <div class="graph-head"><h2 id="graph-title"></h2><button type="button" id="graph-close" class="quiet">Close</button></div>
+  <div id="graph-place"></div>
+</dialog>
 </body>
 </html>

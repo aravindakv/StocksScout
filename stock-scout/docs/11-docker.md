@@ -601,6 +601,17 @@ def test_backtest(web):
     assert r.status_code == 200 and r.json()["months"] > 24 and r.json()["caveats"]
 
 
+def test_graphs_of_every_period(web):
+    seen = {}
+    for r in ("1d", "5d", "1m", "6m", "1y", "5y", "all"):
+        v = web.get("/api/chart/DEMO01", params={"range": r}).json()
+        seen[r] = v["points"]["t"]
+        assert len(seen[r]) > 15 and v["points"]["c"][-1] == v["price"], r
+    assert seen["1d"][0].endswith("T09:15") and seen["1y"][0] > seen["5y"][0] > seen["all"][0]
+    assert web.get("/api/chart/NOPE").status_code == 404
+    assert web.get("/static/chart.js").status_code == 200
+
+
 def test_chosen_stocks_on_the_past(web):
     top = web.post("/api/screens", json={"strategy_id": "momentum_12_1"}).json()["rows"]
     body = {"strategy_id": "momentum_12_1", "symbols": [r["symbol"] for r in top[:3]]}

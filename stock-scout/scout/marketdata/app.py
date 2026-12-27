@@ -13,9 +13,11 @@ from scout.common.config import CommonSettings
 from scout.common.contracts import (
     Accounts,
     CandleBatch,
+    ChartRange,
     HeadlineLabel,
     Holding,
     Instrument,
+    MinuteBatch,
     NewsItem,
     Quote,
     Symbol,
@@ -23,8 +25,8 @@ from scout.common.contracts import (
 from scout.common.db import make_pool, ping
 from scout.common.plugins import PluginHost, watch
 from scout.common.service import create_app, require_internal
+from scout.marketdata import charts, today
 from scout.marketdata import repository as repo
-from scout.marketdata import today
 
 settings = CommonSettings()  # type: ignore[call-arg]
 pool = make_pool(settings.database_url)
@@ -66,6 +68,21 @@ async def put_candles(batch: CandleBatch) -> dict[str, Any]:
         raise HTTPException(404, f"{batch.symbol} is not in the universe") from None
 
 
+@api.put("/minutes")
+async def put_minutes(batch: MinuteBatch) -> dict[str, int]:
+    try:
+        return {"stored": await charts.put_minutes(pool, batch)}
+    except ForeignKeyViolation:
+        raise HTTPException(404, f"{batch.symbol} is not in the universe") from None
+
+
+@api.get("/chart/{symbol}")
+async def get_chart(symbol: Symbol, span: ChartRange = Query(default="1y", alias="range")) -> dict[str, Any]:
+    if (found := await charts.chart(pool, symbol, span)) is None:
+        raise HTTPException(404, f"{symbol} is not in your stock list")
+    return found
+
+
 @api.put("/features/{symbol}")
 async def rebuild_features(symbol: Symbol) -> dict[str, int]:
     return {"snapshots": await repo.rebuild(pool, symbol, plugins.current.scripts)}
@@ -95,6 +112,7 @@ async def get_holdings() -> list[dict[str, Any]]:
 # ---------- live prices, company accounts, news ----------
 @api.put("/quotes")
 async def put_quotes(items: list[Quote]) -> dict[str, int]:
+    await charts.add_live(pool, items)
     return {"stored": await today.put_quotes(pool, items)}
 
 

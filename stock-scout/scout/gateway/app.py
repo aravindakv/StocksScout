@@ -34,6 +34,7 @@ from scout.common.contracts import (
     AllocationRequest,
     BacktestRequest,
     CandleBatch,
+    ChartRange,
     ChosenStocks,
     ClaudeReply,
     CustomStrategy,
@@ -42,6 +43,7 @@ from scout.common.contracts import (
     IdempotencyKey,
     Instrument,
     LineReport,
+    MinuteBatch,
     NewsItem,
     PlanDraft,
     PlanRequest,
@@ -301,6 +303,11 @@ async def holdings() -> Any:
     return await market.request("GET", "/v1/holdings")
 
 
+@api.get("/chart/{symbol}", dependencies=[needs(P.SCREENS_RUN)])
+async def chart(symbol: Symbol, span: Annotated[ChartRange, Query(alias="range")] = "1y") -> Any:
+    return await market.request("GET", f"/v1/chart/{quote(symbol, safe='')}", params={"range": span})
+
+
 @api.get("/quotes", dependencies=[needs(P.SCREENS_RUN)])
 async def quotes() -> Any:
     """The live prices, for the page to refresh its tables."""
@@ -413,6 +420,11 @@ async def put_candles(batch: CandleBatch) -> Any:
     return await market.request("PUT", "/v1/candles", json=batch.model_dump(mode="json"))
 
 
+@ingest.put("/minutes")
+async def put_minutes(batch: MinuteBatch) -> Any:
+    return await market.request("PUT", "/v1/minutes", json=batch.model_dump(mode="json"))
+
+
 @ingest.put("/features/{symbol}")
 async def rebuild_features(symbol: Symbol) -> Any:
     return await market.request("PUT", f"/v1/features/{quote(symbol, safe='')}")
@@ -457,6 +469,6 @@ async def index() -> FileResponse:
 
 @app.get("/static/{name}", include_in_schema=False)
 async def static(name: str) -> FileResponse:
-    if name not in ("app.js", "style.css"):
+    if name not in ("app.js", "chart.js", "style.css"):
         raise HTTPException(404)
     return FileResponse(STATIC / name, headers={"Cache-Control": "no-cache"})

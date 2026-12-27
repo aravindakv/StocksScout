@@ -8,12 +8,12 @@ You build the system in 16 steps. After each step something works, and you can t
 | [2](step-02-foundation.md) | Settings, data shapes, circuit breaker, app factory | Unit tests |
 | [3](step-03-database.md) | Database with one closed area per service | A real Postgres |
 | [4](step-04-kit.md) | The kit for strategies: fields, the gate, plug-in loading | Unit tests |
-| [5](step-05-market-data.md) | Market data service, also for live prices, accounts and news | Postgres; the service alone |
+| [5](step-05-market-data.md) | Market data service, also for graphs, live prices, accounts and news | Postgres; the service alone |
 | [6](step-06-strategies.md) | 13 strategies, and the engine that combines them | Unit tests |
 | [7](step-07-screener.md) | Screener service, two backtests, rules for suggestions | Postgres; the service alone |
 | [8](step-08-agents.md) | The seven agents and their guardrails | Unit tests; a question without any service |
 | [9](step-09-queue.md) | Queue, agents API, worker, and the program that asks Claude | Postgres, Redis; the real `claude` with an imitation of its API |
-| [10](step-10-gateway.md) | Sign-in, roles, the web page | Unit tests; the page alone |
+| [10](step-10-gateway.md) | Sign-in, roles, the web page with its graphs | Unit tests; the page alone |
 | [11](step-11-orders.md) | Allocations; plans to buy, sell and set stop-losses | Postgres; the service alone |
 | [12](step-12-collector.md) | Prices and holdings through Kite CLI, live prices, import of accounts and news | The real `kite` with an imitation of Kite's API |
 | [13](step-13-order-desk.md) | The order desk that asks you to confirm | The same imitation. No real order |
@@ -54,6 +54,16 @@ Some files are long and teach little, such as the style sheet. This creates the 
 ```bash
 python3 ~/projects/build-guide/check.py 10 --write
 ```
+
+**You got a newer version of this guide, and have begun already?** Replace the `build-guide` folder, commit your work, and bring everything up to the step that you have finished to the new state. This example is for step 10:
+
+```bash
+git add . && git commit -m "Before the update"
+python3 ~/projects/build-guide/check.py 10 --update
+git diff --stat                                  # what changed
+```
+
+It replaces files that differ, keeps your version of them in `old-files/`, and runs the test of that step. Your lists in `data/` and your `plugins/advice.yaml` stay as they are. The throwaway database needs the new tables too: stop what runs, then `scripts/alone.py db`, the services and `load` again. If `pyproject.toml` was replaced, repeat the `pip install` of step 1.
 
 To see your progress over all steps:
 

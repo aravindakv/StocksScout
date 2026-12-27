@@ -293,6 +293,7 @@ from scout.common.contracts import (
     AllocationRequest,
     BacktestRequest,
     CandleBatch,
+    ChartRange,
     ChosenStocks,
     ClaudeReply,
     CustomStrategy,
@@ -301,6 +302,7 @@ from scout.common.contracts import (
     IdempotencyKey,
     Instrument,
     LineReport,
+    MinuteBatch,
     NewsItem,
     PlanDraft,
     PlanRequest,
@@ -560,6 +562,11 @@ async def holdings() -> Any:
     return await market.request("GET", "/v1/holdings")
 
 
+@api.get("/chart/{symbol}", dependencies=[needs(P.SCREENS_RUN)])
+async def chart(symbol: Symbol, span: Annotated[ChartRange, Query(alias="range")] = "1y") -> Any:
+    return await market.request("GET", f"/v1/chart/{quote(symbol, safe='')}", params={"range": span})
+
+
 @api.get("/quotes", dependencies=[needs(P.SCREENS_RUN)])
 async def quotes() -> Any:
     """The live prices, for the page to refresh its tables."""
@@ -672,6 +679,11 @@ async def put_candles(batch: CandleBatch) -> Any:
     return await market.request("PUT", "/v1/candles", json=batch.model_dump(mode="json"))
 
 
+@ingest.put("/minutes")
+async def put_minutes(batch: MinuteBatch) -> Any:
+    return await market.request("PUT", "/v1/minutes", json=batch.model_dump(mode="json"))
+
+
 @ingest.put("/features/{symbol}")
 async def rebuild_features(symbol: Symbol) -> Any:
     return await market.request("PUT", f"/v1/features/{quote(symbol, safe='')}")
@@ -716,7 +728,7 @@ async def index() -> FileResponse:
 
 @app.get("/static/{name}", include_in_schema=False)
 async def static(name: str) -> FileResponse:
-    if name not in ("app.js", "style.css"):
+    if name not in ("app.js", "chart.js", "style.css"):
         raise HTTPException(404)
     return FileResponse(STATIC / name, headers={"Cache-Control": "no-cache"})
 ```
@@ -747,6 +759,7 @@ Three files, without a framework or a build step.
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stock Scout</title>
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/chart.js" defer></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -801,14 +814,21 @@ Three files, without a framework or a build step.
         <button type="button" id="save" class="quiet" data-needs="strategies:write">Save as strategy</button>
         <button type="button" id="delete" class="quiet" hidden>Delete</button>
       </div>
-      <div class="try-one" data-needs="backtests:run">
-        <label>Test these settings on one stock <input id="one-stock" maxlength="30" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="INFY"></label>
-        <button type="button" id="test-one" class="quiet">Test on the past</button>
+      <div class="try-one">
+        <label>One stock <input id="one-stock" maxlength="30" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="INFY"></label>
+        <div class="actions">
+          <button type="button" id="graph-one" class="quiet">Graph</button>
+          <button type="button" id="test-one" class="quiet" data-needs="backtests:run">Test these settings on it</button>
+        </div>
       </div>
     </form>
   </section>
   <section id="output" aria-live="polite"><p class="empty">Ask a question or run a screen. Results appear here.</p></section>
 </main>
+<dialog id="graph-box" aria-labelledby="graph-title">
+  <div class="graph-head"><h2 id="graph-title"></h2><button type="button" id="graph-close" class="quiet">Close</button></div>
+  <div id="graph-place"></div>
+</dialog>
 </body>
 </html>
 ```
@@ -870,8 +890,7 @@ summary { cursor: pointer; color: var(--soft); font-size: .92rem; }
 table input[type=checkbox] { width: 1.15rem; height: 1.15rem; margin: 0; }
 .pick th:nth-child(3), .pick td:nth-child(3), th.left, td.left { text-align: left; }
 td.left { white-space: normal; min-width: 13rem; font-size: .92rem; }
-.pickone { display: inline; font-size: 1rem; color: var(--ink); }
-.pickone input { width: 1.1rem; height: 1.1rem; margin: 0 .5rem 0 0; vertical-align: -.15rem; }
+.stock h3 input { width: 1.1rem; height: 1.1rem; margin: 0 .5rem 0 0; vertical-align: -.15rem; }
 .reasons h4 { margin: .7rem 0 .1rem; font-size: .92rem; color: var(--soft); font-weight: 600; }
 .reasons ul { margin: 0; padding-left: 1.2rem; }
 .reasons > div > button { margin-top: .8rem; }
@@ -879,12 +898,37 @@ td.left { white-space: normal; min-width: 13rem; font-size: .92rem; }
 .explained dt { margin-top: .5rem; font-size: .92rem; font-weight: 600; color: var(--soft); }
 .explained dd { margin: 0; }
 .flag { color: var(--warn); }
-.chart { margin: 0; }
-.price-chart { display: block; width: 100%; min-width: 36rem; max-width: 54rem; height: auto; margin: 1rem 0 .3rem; }
-.price-chart .price { fill: none; stroke: var(--soft); stroke-width: 2; stroke-linejoin: round; }
-.price-chart .grid { stroke: var(--line); }
-.price-chart .match { fill: var(--accent); stroke: var(--ground); stroke-width: 2; }
-.price-chart text { fill: var(--soft); font-size: 13px; }
+/* graph */
+.graph { margin: 0; }
+.graph p { margin: .3rem 0; }
+.graph-now { color: var(--soft); }
+.graph-now strong { font-size: 1.6rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+.graph .up { color: var(--accent); }
+.graph .down { color: var(--bad); }
+.graph-plot { height: 300px; cursor: crosshair; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.graph-plot svg { display: block; }
+.graph-plot text { fill: var(--soft); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.graph-plot .grid { stroke: var(--line); }
+.graph-plot .line { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
+.graph-plot .area { fill: currentColor; opacity: .1; }
+.graph-plot .base { stroke: var(--soft); stroke-dasharray: 2 4; }
+.graph-plot .mark { fill: var(--accent); stroke: var(--ground); stroke-width: 2; }
+.graph-plot .cursor line { stroke: var(--soft); stroke-dasharray: 4 3; }
+.graph-plot .cursor circle { fill: currentColor; stroke: var(--ground); stroke-width: 2; }
+.graph-plot .cursor rect { fill: var(--ink); }
+.graph-plot .cursor .tag { fill: var(--ground); }
+.graph-read { min-height: 3em; color: var(--soft); font-size: .92rem; font-variant-numeric: tabular-nums; }
+.graph-tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(5.6rem, 1fr)); gap: .3rem; }
+.graph-tabs button { padding: .4rem .3rem; border-color: transparent; background: none; color: var(--ink); line-height: 1.3; }
+.graph-tabs button:hover { border-color: var(--line); }
+.graph-tabs button[aria-selected=true] { background: var(--ground); border-color: var(--accent); }
+.graph-tabs span, .graph-tabs small { display: block; }
+.graph-tabs small { font-weight: 400; }
+/* end of graph */
+dialog { width: min(60rem, calc(100vw - 1.5rem)); max-height: calc(100vh - 1.5rem); padding: 1.1rem 1.4rem 1.4rem; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+.graph-head { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }
+.stock-name { padding: 0; border: 0; background: none; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .holdings td input[type=number] { width: 5.2rem; margin: 0; }
 .stop { display: flex; align-items: center; gap: .5rem; }
 #output > .actions { margin: 1rem 0; }
@@ -1063,7 +1107,7 @@ function table(result, asked) {
   const rows = result.rows.map((r) => {
     const box = el("input", { type: "checkbox", ariaLabel: `Choose ${r.symbol}` });
     boxes.push([box, r]);
-    return el("tr", {}, tick ? el("td", {}, box) : null, el("td", { textContent: r.rank }), el("td", { textContent: r.symbol, title: r.name }), liveCell(r.symbol),
+    return el("tr", {}, tick ? el("td", {}, box) : null, el("td", { textContent: r.rank }), el("td", {}, stock(r.symbol, r.name)), liveCell(r.symbol),
       several ? el("td", { className: "left", textContent: r.matched_by.map((id) => names[id]).join(", ") }) : null,
       ...columns.map((c) => el("td", { textContent: number(r.metrics[c]) })));
   });
@@ -1120,7 +1164,7 @@ function stockTestView(t) {
       t.horizons.map((h) => [months(h.months), h.matches, h.separate, signed(h.average_pct), signed(h.usual_pct), signed(h.market_pct), h.gained_pct == null ? null : `${h.gained_pct}%`, h.luck_pct == null ? null : `${number(h.luck_pct)}%`])),
     el("h3", { textContent: "In the stock only while it matched, or all the time" }),
     grid(["Stock", "Months invested", "Return by the rule", "Return if held", "Worst fall by the rule", "Worst fall if held", `Matches`, `${months(t.main_months)} after a match`, `Usual ${months(t.main_months)}`],
-      t.stocks.map((s) => [s.symbol, `${s.months_invested} of ${s.months_tested}`, signed(s.rule_total_pct), signed(s.hold_total_pct), signed(s.rule_worst_fall_pct), signed(s.hold_worst_fall_pct), s.matches, signed(s.average_pct), signed(s.usual_pct)])),
+      t.stocks.map((s) => [stock(s.symbol, s.name), `${s.months_invested} of ${s.months_tested}`, signed(s.rule_total_pct), signed(s.hold_total_pct), signed(s.rule_worst_fall_pct), signed(s.hold_worst_fall_pct), s.matches, signed(s.average_pct), signed(s.usual_pct)])),
     el("p", { className: "note", textContent: `Decided once a month, from ${t.first} to ${t.last}. Costs of ${number(t.cost_pct)}% for buying and selling are taken off. Money that is not in the stock earns nothing here.` }),
     t.occasions.length ? el("details", {}, el("summary", { textContent: `All ${t.occasions.length} matches` }),
       grid(["Date", "Stock", "Price", "1 month later", "3 months later", "6 months later"], t.occasions.map((o) => [o.date, o.symbol, `₹${number(o.price)}`, ...["1", "3", "6"].map((h) => signed(o.after[h]))]))) : null,
@@ -1130,26 +1174,26 @@ function stockTestView(t) {
 
 /** The price at each month end, with a dot where the strategy matched. */
 function priceChart(t) {
-  const W = 860, H = 260, left = 64, right = 12, top = 14, bottom = 30, p = t.prices;
+  const p = t.prices, marks = p.flatMap((d, i) => (d.matched ? [i] : []));
   if (p.length < 2) return null;
-  const svg = (tag, attributes, ...children) => {
-    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
-    node.append(...children);
-    return node;
-  };
-  const values = p.map((d) => d.close), low = Math.min(...values), high = Math.max(...values), span = high - low || 1;
-  const x = (i) => left + (i / (p.length - 1)) * (W - left - right), y = (v) => top + (1 - (v - low) / span) * (H - top - bottom);
-  const label = (v, at, anchor, height) => svg("text", { x: at, y: height, "text-anchor": anchor }, v);
-  const lines = [low, (low + high) / 2, high].flatMap((v) => [svg("line", { class: "grid", x1: left, x2: W - right, y1: y(v), y2: y(v) }), label(`₹${Math.round(v).toLocaleString("en-IN")}`, left - 8, "end", y(v) + 4)]);
-  const dots = p.flatMap((d, i) => (d.matched ? [svg("circle", { class: "match", cx: x(i), cy: y(d.close), r: 5.5 }, svg("title", {}, `${d.date}: ₹${number(d.close)}, matched`))] : []));
-  const middle = Math.floor((p.length - 1) / 2);
-  return el("figure", { className: "chart" }, el("div", { className: "scroll" },
-    svg("svg", { class: "price-chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Price of ${t.stocks[0].symbol} at ${p.length} month ends, with ${dots.length} matches marked` },
-      ...lines, svg("polyline", { class: "price", points: p.map((d, i) => `${x(i).toFixed(1)},${y(d.close).toFixed(1)}`).join(" ") }), ...dots,
-      label(p[0].date, x(0), "start", H - 8), label(p[middle].date, x(middle), "middle", H - 8), label(p.at(-1).date, x(p.length - 1), "end", H - 8))),
-    el("figcaption", { className: "note", textContent: "Price at each month end. A dot marks a month end on which the strategy matched." }));
+  return el("div", {}, graph({ data: { t: p.map((d) => d.date), c: p.map((d) => d.close) }, marks, label: t.stocks[0].symbol }),
+    el("p", { className: "note", textContent: "Price at each month end. A dot marks a month end on which the strategy matched." }));
 }
+
+// ---------- graphs ----------
+function openGraph(symbol) {
+  const load = async (range) => {
+    const d = await api("GET", `/chart/${encodeURIComponent(symbol)}?range=${range}`);
+    $("#graph-title").textContent = d.name && d.name !== symbol ? `${symbol}, ${d.name}` : symbol;
+    return d;
+  };
+  $("#graph-title").textContent = symbol;
+  if (!$("#graph-box").open) $("#graph-box").showModal(); // first, because a hidden graph has no width
+  $("#graph-place").replaceChildren(graph({ load, range: "1y", label: `Price of ${symbol}` }));
+}
+
+/** The name of a stock, as a button that opens its graph. */
+const stock = (symbol, name = "") => el("button", { type: "button", className: "stock-name", textContent: symbol, title: name ? `${name}: show the graph` : "Show the graph", onclick: () => openGraph(symbol) });
 
 // ---------- live prices ----------
 const liveCell = (symbol) => { const c = el("td", { className: "live", hidden: true }); c.dataset.symbol = symbol; return c; };
@@ -1227,7 +1271,7 @@ function adviceView(a, title) {
     const box = el("input", { type: "checkbox", ariaLabel: `Choose ${r.symbol}` });
     boxes.push([box, r]);
     return el("article", { className: "stock" },
-      el("h3", {}, el("label", { className: "pickone" }, r.held ? null : box, `${r.symbol}: ${r.suggestion}`)),
+      el("h3", {}, r.held ? null : box, stock(r.symbol, r.name), `: ${r.suggestion}`),
       el("p", { className: "note", textContent: `${r.name}, ₹${number(r.price)}${r.live ? " now" : ` on ${a.as_of}`}. Balance of the rules: ${r.score} on a scale from −100 to 100.` }), reasons(r));
   });
   const test = el("button", { type: "button", className: "quiet", textContent: "Check these rules on the past" });
@@ -1263,7 +1307,7 @@ function holdingsView(a) {
   return [el("h2", { textContent: "Holdings" }), ...a.notes.map((n) => el("p", { className: "warn", textContent: n })),
     el("div", { className: "scroll" }, el("table", { className: "text holdings" },
       el("thead", {}, el("tr", {}, ...["Stock", "Shares", "Paid", "Price", "Gain", "Of all", "Suggestion", "Sell shares", "Stop-loss, % below"].map((t) => el("th", { textContent: t })))),
-      el("tbody", {}, ...lines.map(({ r, sell, stop, distance }) => el("tr", {}, el("td", { textContent: r.symbol, title: r.name }), el("td", { textContent: number(r.held.quantity) }),
+      el("tbody", {}, ...lines.map(({ r, sell, stop, distance }) => el("tr", {}, el("td", {}, stock(r.symbol, r.name)), el("td", { textContent: number(r.held.quantity) }),
         el("td", { textContent: `₹${number(r.held.average_price)}` }), el("td", { textContent: `₹${number(r.price)}` }), el("td", { textContent: signed(r.held.gain_pct) }),
         el("td", { textContent: `${number(r.held.share_pct)}%` }), el("td", { textContent: r.suggestion }), el("td", {}, sell), el("td", {}, el("span", { className: "stop" }, stop, distance))))))),
     el("div", { className: "actions" },
@@ -1272,7 +1316,7 @@ function holdingsView(a) {
     error,
     testTicked(() => a.rows.slice(0, 20), testRules, a.rows.length > 20 ? "Tests the price rules on the first 20 of your holdings." : "Tests the price rules behind these suggestions on all your holdings.", "Test my holdings on the past"),
     el("p", { className: "note", textContent: "Nothing is sold yet. The order desk on your computer shows the plan again and asks you to confirm. The proposed stop-loss distance is three average daily ranges, between 5% and 20%." }),
-    el("h2", { textContent: "Why" }), ...a.rows.map((r) => el("article", { className: "stock" }, el("h3", { textContent: `${r.symbol}: ${r.suggestion}` }), reasons(r)))];
+    el("h2", { textContent: "Why" }), ...a.rows.map((r) => el("article", { className: "stock" }, el("h3", {}, stock(r.symbol, r.name), `: ${r.suggestion}`), reasons(r)))];
 }
 
 // ---------- allocation and order plans ----------
@@ -1324,7 +1368,7 @@ function allocationView(a, buffer) {
   update();
   return el("div", {},
     el("div", { className: "scroll" }, el("table", { className: "text" }, el("thead", {}, el("tr", {}, ...["Stock", "Price", "Limit price", "Shares", "At most", "Note"].map((t) => el("th", { textContent: t })))),
-      el("tbody", {}, ...inputs.map(([i, l], n) => el("tr", {}, el("td", { textContent: l.symbol, title: l.name }), el("td", { textContent: `₹${number(l.last_close)}` }),
+      el("tbody", {}, ...inputs.map(([i, l], n) => el("tr", {}, el("td", {}, stock(l.symbol, l.name)), el("td", { textContent: `₹${number(l.last_close)}` }),
         el("td", { textContent: `₹${number(l.limit_price)}` }), el("td", {}, i), values[n], el("td", { className: "note", textContent: l.note })))))),
     total, ...a.notes.map((n) => el("p", { className: "warn", textContent: n })), send,
     el("p", { className: "note", textContent: "Nothing is ordered yet. The order desk on your computer shows the plan again and asks you to confirm." }), error);
@@ -1371,7 +1415,7 @@ function answerView(job) {
     el("p", { className: "note", textContent: a.why_this_strategy }),
     a.extra_conditions.length ? el("p", { className: "note", textContent: "Extra criteria: " + a.extra_conditions.map((c) => `${c.field} ${c.op} ${c.other ?? c.value ?? `${c.low} and ${c.high}`}`).join(", ") }) : null,
     ...a.stocks.map((s) => el("article", { className: "stock" },
-      el("h3", { textContent: `${s.rank}. ${s.symbol} ` }, s.already_held ? el("span", { className: "held", textContent: "already in your holdings" }) : null),
+      el("h3", {}, `${s.rank}. `, stock(s.symbol), " ", s.already_held ? el("span", { className: "held", textContent: "already in your holdings" }) : null),
       s.suggestion ? el("p", {}, el("strong", { textContent: s.suggestion.suggestion }), ` (${s.suggestion.score} on a scale from −100 to 100)`) : null,
       el("p", { textContent: s.why_listed }),
       el("p", { className: "risk", textContent: s.watch_out }))),
@@ -1398,7 +1442,7 @@ async function sendQuestion(question) {
 function grid(columns, rows) {
   return el("div", { className: "scroll" }, el("table", { className: "text" },
     el("thead", {}, el("tr", {}, ...columns.map((c) => el("th", { textContent: c })))),
-    el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", { textContent: c ?? "–" })))))));
+    el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", {}, c ?? "–")))))));
 }
 
 function systemView({ plugins, llm }) {
@@ -1454,14 +1498,22 @@ $("#backtest").onclick = (e) => busy(e.target, async () => {
   output(el("p", { className: "empty", textContent: "Testing the screen on every past month…" }));
   output(...backtestView(await api("POST", "/backtests", readForm())));
 });
-$("#test-one").onclick = (e) => busy(e.target, async () => {
+const oneStock = () => {
   const symbol = $("#one-stock").value.trim().toUpperCase();
   if (!symbol) throw new Error("Enter the symbol of a stock, for example INFY.");
+  return symbol;
+};
+$("#graph-one").onclick = (e) => busy(e.target, async () => openGraph(oneStock()));
+$("#graph-close").onclick = () => $("#graph-box").close();
+$("#graph-box").onclick = (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); }; // a click beside it
+$("#graph-box").onclose = () => $("#graph-place").replaceChildren();
+$("#test-one").onclick = (e) => busy(e.target, async () => {
+  const symbol = oneStock();
   if (!$("#screen").reportValidity()) return;
   output(el("p", { className: "empty", textContent: `Testing these settings on every past month of ${symbol}…` }));
   output(...stockTestView(await testStocks(readForm(), [symbol])));
 });
-$("#one-stock").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#test-one").click(); } };
+$("#one-stock").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#graph-one").click(); } };
 $("#save").onclick = (e) => busy(e.target, async () => {
   if (!$("#screen").reportValidity()) return;
   const form = readForm(), strategyParts = [{ strategy_id: form.strategy_id, params: form.params, weight: form.weight }, ...form.more];
@@ -1494,6 +1546,565 @@ load().catch(() => show("login"));
 ```
 
 
+### Graphs
+
+Click the name of a stock anywhere on the page, or enter a symbol under **One stock** and press **Graph**. Move the mouse or a finger over the graph, or use the arrow keys: a cross follows the line, and shows the time, the price, open, high, low, volume and the change since the start.
+
+| Tab | One point is | The change is counted from |
+|---|---|---|
+| 1 day | 5 minutes | The close of the day before, the dotted line |
+| 5 days | 5 minutes, trading days only | The close before the first of the five days |
+| 1 month, 6 months, 1 year, 5 years | 1 day | The close at the start of the period |
+| All time | 1 week, or 1 day below 1,500 days | The first price that Kite has |
+
+- The daily sync brings the prices. While `scripts/live.sh` runs, the graphs of 1 and 5 days renew themselves every minute.
+- Live prices are looked at every 30 seconds, so highs and lows of today can be missed. The sync after 16:00 replaces them with the real ones.
+- NSE's closing price is an average of the last half hour. So the point at 15:30 can differ a little from the one before.
+- Dividends are not part of the change.
+- A stock younger than the period says so below the graph.
+- There are graphs for the stocks in your list only, not for indices such as NIFTY 50.
+
+The points come from the market data service:
+
+**`scout/marketdata/charts.py`**
+
+```python
+"""Prices for the graphs: from one day in steps of five minutes to the whole history.
+
+`view` is plain arithmetic on lists, so that it can be tested without a database.
+"""
+
+import calendar
+from datetime import date, datetime, timedelta
+from datetime import time as clock
+from typing import Any, NamedTuple
+from zoneinfo import ZoneInfo
+
+from scout.common.contracts import ChartRange, MinuteBatch, Quote
+from scout.common.db import Pool
+
+IST = ZoneInfo("Asia/Kolkata")
+OPENS, CLOSES = clock(9, 15), clock(15, 30)
+KEEP_DAYS = 15
+STEP = timedelta(minutes=5)
+MONTHS: dict[str, int] = {"1m": 1, "6m": 6, "1y": 12, "5y": 60}
+MANY_DAYS = 1500  # more points than that do not fit on a screen, so they are joined to weeks
+
+
+class Bar(NamedTuple):
+    at: date | datetime  # a trading day, or the start of five minutes in Indian time
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int | None
+
+
+def day_of(b: Bar) -> date:
+    return b.at.date() if isinstance(b.at, datetime) else b.at
+
+
+# ---------- storing ----------
+async def put_minutes(pool: Pool, batch: MinuteBatch) -> int:
+    """Replaces the prices of the days `first` to `last`. So prices that the live program put together
+    disappear as soon as the real ones are there, also on a holiday on which there was no trading."""
+    start = datetime.combine(batch.first, clock(0), IST)
+    end = datetime.combine(batch.last + timedelta(days=1), clock(0), IST)
+    async with pool.connection() as conn, conn.transaction():
+        await conn.execute(
+            "delete from minutes where symbol = %s and ((at >= %s and at < %s) or at < %s)",
+            (batch.symbol, start, end, end - timedelta(days=KEEP_DAYS)),
+        )
+        async with conn.cursor() as cur:
+            await cur.executemany(
+                """insert into minutes (symbol, at, open, high, low, close, volume, live)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                [(batch.symbol, *b, not batch.complete) for b in batch.bars if start <= b[0] < end],
+            )
+    return len(batch.bars)
+
+
+def five_minutes(at: datetime) -> datetime | None:
+    """The start of the five minutes that a moment belongs to, or None outside trading hours."""
+    local = at.astimezone(IST)
+    if not OPENS <= local.time() <= clock(15, 35):
+        return None
+    start = local.replace(minute=local.minute // 5 * 5, second=0, microsecond=0)
+    last = datetime.combine(local.date(), CLOSES, IST) - STEP
+    return min(start, last)
+
+
+async def add_live(pool: Pool, items: list[Quote]) -> int:
+    """Joins live prices to steps of five minutes. Only prices of a market that moves count."""
+    rows = [
+        (q.symbol, at, *[q.price] * 4, q.symbol) for q in items if q.trading and (at := five_minutes(q.at))
+    ]
+    if not rows:
+        return 0
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.executemany(
+            """insert into minutes (symbol, at, open, high, low, close, live)
+               select %s, %s, %s, %s, %s, %s, true where exists (select 1 from instruments where symbol = %s)
+               on conflict (symbol, at) do update set high = greatest(minutes.high, excluded.high),
+                 low = least(minutes.low, excluded.low), close = excluded.close
+               where minutes.live""",
+            rows,
+        )
+        return max(cur.rowcount, 0)
+
+
+# ---------- reading ----------
+async def chart(pool: Pool, symbol: str, span: ChartRange) -> dict[str, Any] | None:
+    async with pool.connection() as conn:
+        found = await (
+            await conn.execute("select name from instruments where symbol = %s", (symbol,))
+        ).fetchone()
+        if not found:
+            return None
+        cur = await conn.execute(
+            "select date as at, open, high, low, close, volume from candles where symbol = %s order by date",
+            (symbol,),
+        )
+        days = [Bar(**r) for r in await cur.fetchall()]
+        cur = await conn.execute(
+            "select at, open, high, low, close, volume from minutes where symbol = %s order by at", (symbol,)
+        )
+        minutes = [Bar(**r | {"at": r["at"].astimezone(IST)}) for r in await cur.fetchall()]
+    return {"symbol": symbol, "name": found["name"], **view(days, minutes, span)}
+
+
+def join(bars: list[Bar], at: date | datetime) -> Bar:
+    known = [b.volume for b in bars if b.volume is not None]
+    return Bar(
+        at, bars[0].open, max(b.high for b in bars), min(b.low for b in bars), bars[-1].close,
+        sum(known) if len(known) == len(bars) else None,
+    )  # fmt: skip
+
+
+def group(bars: list[Bar], key: Any) -> list[list[Bar]]:
+    out: list[list[Bar]] = []
+    for b in bars:
+        if out and key(out[-1][-1]) == key(b):
+            out[-1].append(b)
+        else:
+            out.append([b])
+    return out
+
+
+def months_before(day: date, months: int) -> date:
+    y, m = divmod(day.year * 12 + day.month - 1 - months, 12)
+    return date(y, m + 1, min(day.day, calendar.monthrange(y, m + 1)[1]))
+
+
+def view(days: list[Bar], minutes: list[Bar], span: ChartRange) -> dict[str, Any]:
+    """The points of one graph, the price it started from, and the change over every period."""
+    sessions = [g for g in group(minutes, day_of) if len(g) > 1]
+    for g in sessions:  # today, and days that the daily sync has not brought yet
+        if not days or day_of(g[0]) > day_of(days[-1]):
+            days = [*days, join(g, day_of(g[0]))]
+    parts = {s: period(days, sessions, s) for s in ("1d", "5d", *MONTHS, "all")}
+    points, base = parts[span]
+    price = days[-1].close if days else None
+    columns: list[Any] = list(zip(*points, strict=True)) or [()] * 6
+    return {
+        "range": span,
+        "as_of": days[-1].at if days else None,
+        "price": price,
+        "base": base,
+        "unit": "minutes"
+        if span in ("1d", "5d")
+        else "week"
+        if span == "all" and len(days) > MANY_DAYS
+        else "day",
+        "changes": {
+            s: round((price / b - 1) * 100, 2) if b and price else None for s, (_, b) in parts.items()
+        },
+        # A stock may be younger than the period. Then the graph begins with its first day.
+        "shorter": span in MONTHS
+        and bool(days)
+        and day_of(days[0]) > months_before(day_of(days[-1]), MONTHS[span]),
+        "points": {
+            "t": [f"{t:%Y-%m-%dT%H:%M}" if isinstance(t, datetime) else t.isoformat() for t in columns[0]],
+            **{k: list(columns[i]) for i, k in enumerate("ohlcv", 1)},
+        },
+    }
+
+
+def period(days: list[Bar], sessions: list[list[Bar]], span: str) -> tuple[list[Bar], float | None]:
+    """The points of a period, and the price that its change is counted from."""
+    if not days:
+        return [], None
+    if span in ("1d", "5d"):
+        chosen = sessions[-1 if span == "1d" else -5 :]
+        if not chosen:
+            return [], None
+        before = [d for d in days if day_of(d) < day_of(chosen[0][0])]
+        base = before[-1].close if before else chosen[0][0].open
+        return [b for g in chosen for b in finished(g, days)], base
+    if span == "all":
+        joined = [join(g, g[-1].at) for g in group(days, lambda b: b.at.isocalendar()[:2])]
+        return (joined if len(days) > MANY_DAYS else days), days[0].close
+    start = months_before(day_of(days[-1]), MONTHS[span])
+    first = max((i for i, d in enumerate(days) if day_of(d) <= start), default=0)
+    return days[first:], days[first].close
+
+
+def finished(session: list[Bar], days: list[Bar]) -> list[Bar]:
+    """NSE's closing price is an average of the last half hour, not the last trade. It gets a point of
+    its own at 15:30, so that the graph ends at the price that every other page shows."""
+    day = day_of(session[0])
+    end = datetime.combine(day, CLOSES, IST)
+    if session[-1].at != end - STEP:
+        return session  # the day is not over
+    close = {day_of(d): d.close for d in days}.get(day, session[-1].close)
+    return [*session, Bar(end, close, close, close, close, None)]
+```
+
+
+The graph itself is one script without any library. The look follows what most price pages do; no code of others is in it.
+
+**`scout/gateway/static/chart.js`**
+
+```javascript
+"use strict";
+/* A price graph with a cursor, without any library.
+
+   graph({ load, range })   with tabs: `load(range)` returns the data of one period, as GET /api/chart gives it
+   graph({ data, marks })   one fixed graph: data = { t: [dates], c: [prices] }, marks = numbers of the points with a dot
+
+   Move the mouse or a finger over the graph, or use the arrow keys. */
+const RANGES = { "1d": "1 day", "5d": "5 days", "1m": "1 month", "6m": "6 months", "1y": "1 year", "5y": "5 years", all: "All time" };
+
+function graph({ load, data, range = "1y", marks = [], label = "Price" }) {
+  const HEIGHT = 300, TOP = 14, BOTTOM = 28, RIGHT = 74, MONTH = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+  const make = (tag, props = {}, ...children) => { const n = Object.assign(document.createElement(tag), props); n.append(...children); return n; };
+  const svg = (tag, attributes = {}, text) => {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attributes)) n.setAttribute(k, v);
+    if (text != null) n.textContent = text;
+    return n;
+  };
+  const money = (v) => v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const change = (v) => `${v < 0 ? "▼ −" : "▲ +"}${Math.abs(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+  const mood = (v) => (v == null ? "" : v < 0 ? "down" : "up");
+  // "2026-12-24T09:15" or "2026-12-24". Read as text, so that the time zone of the computer changes nothing.
+  const part = (t) => ({ y: t.slice(0, 4), m: MONTH[Number(t.slice(5, 7)) - 1], d: String(Number(t.slice(8, 10))), time: t.slice(11, 16) });
+  const when = (t) => { const p = part(t); return `${p.d} ${p.m} ${p.y}${p.time ? `, ${p.time}` : ""}`; };
+
+  const now = make("p", { className: "graph-now" }), read = make("p", { className: "graph-read" }), note = make("p", { className: "note" });
+  const plot = make("div", { className: "graph-plot", tabIndex: 0 }), tabs = make("div", { className: "graph-tabs" });
+  const box = make("figure", { className: "graph" }, now, plot, read, tabs, note);
+  plot.setAttribute("role", "img");
+  read.setAttribute("role", "status"); // read aloud when the arrow keys move the cursor
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "Period");
+  const known = new Map();
+  let shown = null, at = null, cursor = null, x, y;
+
+  // ---------- drawing ----------
+  /** Round numbers for the price axis, at most `count`. */
+  function steps(low, high, count) {
+    const raw = (high - low) / count, power = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 2.5, 5, 10].map((f) => f * power).find((s) => s >= raw);
+    return Array.from({ length: count + 2 }, (_, i) => (Math.ceil(low / step) + i) * step).filter((v) => v <= high);
+  }
+
+  /** Where the time axis gets a label: at each new hour, day, month or year, as far as there is room. */
+  function dates(t, room) {
+    const days = t.length < 40 ? "d" : null, hours = new Set(t.map((s) => s.slice(0, 10))).size === 1 && part(t[0]).time;
+    const span = Number(t.at(-1).slice(0, 4)) - Number(t[0].slice(0, 4));
+    const key = hours ? (s) => s.slice(11, 13) : part(t[0]).time || days ? (s) => s.slice(0, 10) : span > 2 ? (s) => s.slice(0, 4) : (s) => s.slice(0, 7);
+    const text = (s) => { const p = part(s); return hours ? p.time : part(t[0]).time || days ? `${p.d} ${p.m}` : span > 2 ? p.y : p.m === "Jan" ? p.y : p.m; };
+    const news = t.map((s, i) => i).filter((i) => i === 0 ? Boolean(part(t[0]).time) && !hours : key(t[i]) !== key(t[i - 1]));
+    const skip = Math.max(1, Math.ceil(news.length / Math.max(1, Math.floor(room / 64))));
+    return news.filter((_, n) => n % skip === 0).map((i) => [i, text(t[i])]);
+  }
+
+  function draw() {
+    const width = Math.floor(plot.clientWidth);
+    if (!shown || !width) return;
+    const { t, c } = shown.points, right = width - RIGHT, bottom = HEIGHT - BOTTOM, oneDay = shown.range === "1d";
+    const all = oneDay && shown.base ? [...c, shown.base] : c, pad = (Math.max(...all) - Math.min(...all)) * 0.07 || all[0] * 0.01;
+    const low = Math.min(...all) - pad, high = Math.max(...all) + pad;
+    const slots = oneDay ? Math.max(75, c.length - 1) : Math.max(1, c.length - 1); // a day that is not over leaves room for the rest
+    x = (i) => 6 + (i / slots) * (right - 12);
+    y = (v) => TOP + ((high - v) / (high - low)) * (bottom - TOP);
+    const line = c.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join("L");
+    const decimals = high - low < 5 ? 2 : high - low < 50 ? 1 : 0;
+    const picture = svg("svg", { width, height: HEIGHT, viewBox: `0 0 ${width} ${HEIGHT}`, class: shown.mood });
+    for (const v of steps(low, high, 5)) {
+      picture.append(svg("line", { class: "grid", x1: 0, x2: right, y1: y(v), y2: y(v) }),
+        svg("text", { x: right + 8, y: y(v) + 4 }, v.toLocaleString("en-IN", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })));
+    }
+    for (const [i, text] of dates(t, right)) {
+      picture.append(svg("text", { x: Math.min(Math.max(x(i), 18), right - 18), y: HEIGHT - 8, "text-anchor": "middle" }, text));
+    }
+    picture.append(svg("path", { class: "area", d: `M${x(0)},${bottom}L${line}L${x(c.length - 1)},${bottom}Z` }), svg("path", { class: "line", d: `M${line}` }));
+    if (oneDay && shown.base) picture.append(svg("line", { class: "base", x1: 0, x2: right, y1: y(shown.base), y2: y(shown.base) }));
+    for (const i of marks) picture.append(svg("circle", { class: "mark", cx: x(i), cy: y(c[i]), r: 5 }));
+    cursor = svg("g", { class: "cursor", visibility: "hidden" });
+    const [down, across, dot] = [svg("line", { y1: TOP, y2: bottom }), svg("line", { x1: 0, x2: right }), svg("circle", { r: 5 })];
+    const tag = () => [svg("rect", { rx: 3, height: 22 }), svg("text", { class: "tag" })], [priceBox, priceText] = tag(), [timeBox, timeText] = tag();
+    cursor.append(down, across, dot, priceBox, priceText, timeBox, timeText);
+    const place = (node, values) => { for (const [k, v] of Object.entries(values)) node.setAttribute(k, v); };
+    cursor.move = (i) => {
+      const px = x(i), py = y(c[i]), time = when(t[i]), wide = time.length * 7 + 14, from = Math.min(Math.max(px - wide / 2, 0), right - wide);
+      place(down, { x1: px, x2: px }); place(across, { y1: py, y2: py }); place(dot, { cx: px, cy: py });
+      place(priceBox, { x: right + 2, y: py - 11, width: RIGHT - 2 }); place(priceText, { x: right + 8, y: py + 4 });
+      place(timeBox, { x: from, y: bottom + 3, width: wide }); place(timeText, { x: from + 7, y: bottom + 18 });
+      priceText.textContent = money(c[i]); timeText.textContent = time;
+      cursor.setAttribute("visibility", "visible");
+    };
+    picture.append(cursor);
+    plot.replaceChildren(picture);
+    point(at);
+  }
+
+  // ---------- cursor ----------
+  function point(i) {
+    at = i;
+    if (!shown) return;
+    const { t, o, h, l, c, v } = shown.points;
+    if (i == null) {
+      cursor?.setAttribute("visibility", "hidden");
+      const top = Math.max(...(h?.length ? h : c)), bottom = Math.min(...(l?.length ? l : c));
+      read.textContent = `Highest ₹${money(top)}, lowest ₹${money(bottom)} in this period`;
+      return;
+    }
+    cursor?.move(i);
+    const facts = o ? [`open ${money(o[i])}`, `high ${money(h[i])}`, `low ${money(l[i])}`, `close ${money(c[i])}`] : [`₹${money(c[i])}`];
+    if (v?.[i]) facts.push(`volume ${v[i].toLocaleString("en-IN", { notation: "compact", maximumFractionDigits: 1 })}`);
+    if (shown.base) facts.push(`${change((c[i] / shown.base - 1) * 100)} since the start`);
+    if (marks.includes(i)) facts.push("matched");
+    read.textContent = `${shown.unit === "week" ? "Week to " : ""}${when(t[i])}: ${facts.join(", ")}`;
+  }
+  const nearest = (e) => {
+    const n = shown.points.c.length, step = n > 1 ? x(1) - x(0) : 1;
+    return Math.min(n - 1, Math.max(0, Math.round((e.clientX - plot.getBoundingClientRect().left - x(0)) / step)));
+  };
+  plot.onpointermove = plot.onpointerdown = (e) => { if (shown && x) point(nearest(e)); };
+  plot.onpointerleave = (e) => { if (e.pointerType === "mouse") point(null); }; // a finger leaves its mark, to be read
+  plot.onblur = () => point(null);
+  plot.onkeydown = (e) => {
+    if (!shown) return;
+    const last = shown.points.c.length - 1, from = at ?? last + 1;
+    const to = { ArrowLeft: from - 1, ArrowRight: from + 1, PageUp: from - 10, PageDown: from + 10, Home: 0, End: last }[e.key];
+    if (to != null) { e.preventDefault(); point(Math.min(last, Math.max(0, to))); }
+    if (e.key === "Escape" && at != null) { e.stopPropagation(); e.preventDefault(); point(null); }
+  };
+
+  // ---------- periods ----------
+  function show(d) {
+    const points = d.points ?? d, { c } = points, moved = d.changes ? d.changes[d.range] : (c.at(-1) / c[0] - 1) * 100;
+    at = null;
+    if (!c.length) {
+      shown = null;
+      plot.replaceChildren(make("p", { className: "empty", textContent: "No prices within the day yet. They come with the next scripts/sync.sh." }));
+      now.textContent = read.textContent = note.textContent = "";
+    } else {
+      shown = { ...d, points, base: d.base ?? c[0], mood: mood(moved) };
+      now.replaceChildren(make("strong", { textContent: `₹${money(d.price ?? c.at(-1))}` }), " ", make("span", { className: mood(moved), textContent: change(moved) }),
+        ` ${d.range === "all" ? "since the first price" : d.range ? `in ${RANGES[d.range]}` : `since ${when(points.t[0])}`}`);
+      note.textContent = d.shorter ? `The prices begin on ${when(points.t[0])}, so this is less than ${RANGES[d.range]}.`
+        : d.range === "1d" ? "The dotted line is the closing price of the day before." : "";
+      draw();
+      plot.setAttribute("aria-label", `${label}, ${when(points.t[0])} to ${when(points.t.at(-1))}. ${read.textContent} Use the arrow keys to read single prices.`);
+    }
+    for (const b of tabs.children) {
+      const v = d.changes?.[b.dataset.range];
+      b.setAttribute("aria-selected", b.dataset.range === d.range);
+      b.tabIndex = b.dataset.range === d.range ? 0 : -1;
+      b.lastChild.textContent = v == null ? "–" : change(v).slice(2);
+      b.lastChild.className = mood(v);
+    }
+  }
+  async function choose(r, again = false) {
+    range = r;
+    try {
+      if (again || !known.has(r)) { box.setAttribute("aria-busy", "true"); known.set(r, await load(r)); }
+      if (range === r) { const keep = again ? at : null; show(known.get(r)); if (keep != null && shown) point(Math.min(keep, shown.points.c.length - 1)); }
+    } catch (e) {
+      if (range === r && !again) { shown = null; plot.replaceChildren(make("p", { className: "error", textContent: e.message })); now.textContent = read.textContent = note.textContent = ""; }
+    } finally { if (range === r) box.removeAttribute("aria-busy"); }
+  }
+
+  if (load) {
+    for (const [r, name] of Object.entries(RANGES)) {
+      const b = make("button", { type: "button", onclick: () => choose(r) }, make("span", { textContent: name }), make("small", { textContent: "–" }));
+      b.dataset.range = r;
+      b.setAttribute("role", "tab");
+      tabs.append(b);
+    }
+    tabs.onkeydown = (e) => {
+      const all = [...tabs.children], next = all.indexOf(document.activeElement) + { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+      if (all[next]) { all[next].focus(); all[next].click(); }
+    };
+    choose(range);
+    // Prices within the day can still move. Nobody looks at a graph that has left the page.
+    const timer = setInterval(() => {
+      if (!box.isConnected) clearInterval(timer);
+      else if (!document.hidden && ["1d", "5d"].includes(range)) choose(range, true);
+    }, 60_000);
+  } else {
+    tabs.remove();
+    show(data);
+  }
+  new ResizeObserver(draw).observe(plot);
+  return box;
+}
+```
+
+
+**`tests/unit/test_charts.py`**
+
+```python
+"""The arithmetic of the graphs, without a database."""
+
+from datetime import date, datetime, timedelta
+
+import pytest
+
+from scout.common.contracts import MinuteBatch
+from scout.marketdata.charts import IST, Bar, five_minutes, months_before, view
+from scout_sdk.sample import demo_candles, demo_minutes
+
+END = date(2026, 12, 24)
+
+
+def days(count=2000, end=END, price=lambda n: 100.0 + n):
+    """One bar for each calendar day. The last closes at price(count - 1)."""
+    return [
+        Bar(end - timedelta(days=count - 1 - n), price(n), price(n) + 1, price(n) - 1, price(n), 10)
+        for n in range(count)
+    ]
+
+
+def minutes(day, prices, start=(9, 15)):
+    first = datetime(day.year, day.month, day.day, *start, tzinfo=IST)
+    return [Bar(first + timedelta(minutes=5 * n), p, p + 1, p - 1, p, 5) for n, p in enumerate(prices)]
+
+
+@pytest.mark.parametrize(
+    ("day", "months", "expected"),
+    [
+        ("2026-12-24", 1, "2026-11-24"),
+        ("2026-03-31", 1, "2026-02-28"),
+        ("2024-03-31", 1, "2024-02-29"),
+        ("2026-01-15", 60, "2021-01-15"),
+        ("2026-06-30", 6, "2025-12-30"),
+    ],
+)
+def test_months_before(day, months, expected):
+    assert months_before(date.fromisoformat(day), months) == date.fromisoformat(expected)
+
+
+def test_the_change_counts_from_the_price_at_the_start():
+    v = view(days(), [], "1m")
+    assert v["points"]["t"][0] == "2026-11-24" and v["points"]["t"][-1] == "2026-12-24"
+    first, last = v["points"]["c"][0], v["points"]["c"][-1]
+    assert (
+        v["base"] == first and v["changes"]["1m"] == round((last / first - 1) * 100, 2) and not v["shorter"]
+    )
+
+
+def test_a_period_that_starts_on_a_holiday_uses_the_last_price_before_it():
+    bars = [b for b in days() if b.at != date(2026, 11, 24)]
+    assert view(bars, [], "1m")["points"]["t"][0] == "2026-11-23"
+
+
+def test_a_young_stock_says_that_the_period_is_shorter():
+    v = view(days(100), [], "1y")
+    assert v["shorter"] and v["base"] == 100 and len(v["points"]["t"]) == 100
+    assert not view(days(100), [], "all")["shorter"]
+
+
+def test_a_long_history_is_joined_to_weeks_without_losing_extremes():
+    bars = days(3000)
+    bars[1000] = bars[1000]._replace(high=9999.0)
+    v = view(bars, [], "all")
+    assert v["unit"] == "week" and len(v["points"]["t"]) < 450 and max(v["points"]["h"]) == 9999
+    assert v["points"]["c"][-1] == bars[-1].close and sum(v["points"]["v"]) == 30_000
+    assert view(days(1000), [], "all")["unit"] == "day"
+
+
+def test_one_day_is_compared_with_the_close_before():
+    yesterday, today = END - timedelta(days=1), END
+    bars = minutes(yesterday, [50] * 75) + minutes(today, [110] * 75)
+    v = view(days(), bars, "1d")
+    assert v["points"]["t"][0] == "2026-12-24T09:15" and v["base"] == days()[-2].close
+    # The official closing price of the day stands at 15:30, whatever the last trade was.
+    assert (
+        v["points"]["t"][-1] == "2026-12-24T15:30" and v["points"]["c"][-1] == days()[-1].close == v["price"]
+    )
+    assert v["changes"]["1d"] == round((v["price"] / v["base"] - 1) * 100, 2)
+
+
+def test_five_days_are_trading_days():
+    bars = [b for n in (9, 8, 7, 3, 2, 1, 0) for b in minutes(END - timedelta(days=n), [100, 101])]
+    v = view(days(), bars, "5d")
+    assert sorted({t[:10] for t in v["points"]["t"]}) == [
+        "2026-12-17",
+        "2026-12-21",
+        "2026-12-22",
+        "2026-12-23",
+        "2026-12-24",
+    ]
+    assert v["base"] == next(d.close for d in days() if d.at == date(2026, 12, 16))
+
+
+def test_today_joins_the_daily_graphs_before_the_evening_sync():
+    known = days(end=END - timedelta(days=1))
+    v = view(known, minutes(END, [200, 190, 215]), "1m")
+    assert v["points"]["t"][-1] == "2026-12-24" and v["price"] == 215
+    assert (v["points"]["o"][-1], v["points"]["h"][-1], v["points"]["l"][-1]) == (200, 216, 189)
+    assert (
+        view(known, minutes(END, [200, 190, 215]), "1d")["points"]["t"][-1] == "2026-12-24T09:25"
+    )  # still open
+
+
+def test_without_prices_nothing_breaks():
+    v = view([], [], "1y")
+    assert v["points"]["t"] == [] and v["price"] is None and set(v["changes"].values()) == {None}
+    v = view(days(), [], "1d")
+    assert v["points"]["c"] == [] and v["changes"]["1d"] is None and v["changes"]["1y"] is not None
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [
+        ("09:14", None),
+        ("09:15", "09:15"),
+        ("11:03", "11:00"),
+        ("15:29", "15:25"),
+        ("15:30", "15:25"),
+        ("16:00", None),
+    ],
+)
+def test_live_prices_belong_to_five_minutes(moment, expected):
+    at = datetime.fromisoformat(f"2026-12-24T{moment}:20+05:30")
+    got = five_minutes(at)
+    assert (got and f"{got:%H:%M}") == expected
+
+
+def test_a_time_without_zone_is_refused():
+    row = ("2026-12-24T09:15:00", 1, 1, 1, 1, 1)
+    with pytest.raises(ValueError, match="timezone"):
+        MinuteBatch(symbol="A", first=END, last=END, bars=[row])
+
+
+def test_invented_minutes_fit_the_invented_days():
+    candles = demo_candles(3, END, 30)
+    bars = demo_minutes(candles)
+    assert len(bars) == 375 and MinuteBatch(symbol="A", first=candles[-5][0], last=END, bars=bars)
+    _, o, h, lo, c, _ = candles[-1]
+    assert (
+        bars[-75][1] == o
+        and bars[-1][4] == c
+        and max(b[2] for b in bars[-75:]) <= h
+        and min(b[3] for b in bars[-75:]) >= lo
+    )
+```
+
+
 ## 5. The routes
 
 | Route | Purpose |
@@ -1504,6 +2115,7 @@ load().catch(() => show("login"));
 | `POST /api/screens` | Run one or several strategies |
 | `POST /api/custom-strategies`, `DELETE /api/custom-strategies/{id}` | Your saved combinations and criteria |
 | `POST /api/backtests` | Test a strategy on the past |
+| `GET /api/chart/{symbol}?range=1y` | The points of a graph: `1d`, `5d`, `1m`, `6m`, `1y`, `5y`, `all` |
 | `POST /api/backtests/stocks` | Test it on up to 20 chosen stocks |
 | `POST /api/research`, `GET /api/research/{id}` | Ask the agents, fetch the answer |
 | `GET /api/holdings` | Holdings from the last sync, admin only |
@@ -1610,6 +2222,7 @@ EXPECTED = {
     "GET /api/holdings": P.HOLDINGS_READ,
     "GET /api/system": P.SYSTEM_READ,
     "GET /api/quotes": P.SCREENS_RUN,
+    "GET /api/chart/{symbol}": P.SCREENS_RUN,
     "POST /api/advice": P.ADVICE_READ,
     "POST /api/advice/explain": P.ADVICE_READ,
     "POST /api/advice/backtest": P.ADVICE_READ,

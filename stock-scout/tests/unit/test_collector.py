@@ -9,7 +9,14 @@ import pytest
 
 from scout.collector import kite_cli, sync
 from scout.collector.kite_cli import KiteCli, KiteError, LoginRequired, clean_candles
-from scout.collector.sync import IST, full_history, last_complete_day, read_universe, sync_symbol
+from scout.collector.sync import (
+    IST,
+    full_history,
+    last_complete_day,
+    read_universe,
+    sync_minutes,
+    sync_symbol,
+)
 
 
 @pytest.fixture
@@ -171,3 +178,41 @@ def test_universe_file_format(tmp_path):
     )
     assert read_universe(p) == ["INFY", "M&M"]
     assert len(read_universe(sync.pathlib.Path("data/universe.csv"))) >= 25
+
+
+# ---------- prices within the day ----------
+class Minutes:
+    """Kite and Stock Scout in one, for the five-minute prices."""
+
+    def __init__(self, bars=(("2026-12-24T09:15:00+05:30", 1, 1, 1, 1, 1),), fail=()):
+        self.bars, self.fail, self.asked, self.stored = list(bars), fail, [], []
+
+    def minute_candles(self, token, start, end):
+        self.asked.append((token, start, end))
+        if token in self.fail:
+            raise KiteError("busy")
+        return self.bars
+
+    def put_minutes(self, symbol, first, last, bars, *, complete):
+        self.stored.append((symbol, complete))
+
+
+def test_minutes_are_fetched_only_for_stocks_that_need_them():
+    m, day = Minutes(fail=(3,)), date(2026, 12, 24)
+    states = [
+        {"symbol": "NEW", "instrument_token": 1, "last_minute": None},
+        {"symbol": "DONE", "instrument_token": 2, "last_minute": "2026-12-24T09:55:00+00:00"},
+        {"symbol": "BUSY", "instrument_token": 3, "last_minute": "2026-12-23T09:55:00+00:00"},
+        {"symbol": "OLD", "instrument_token": 4, "last_minute": "2026-12-23T09:55:00+00:00"},
+    ]
+    assert sync_minutes(m, m, states, day) == 1  # one failed, and the next one still came
+    assert [a[0] for a in m.asked] == [1, 3, 4] and m.asked[0][1:] == (date(2026, 12, 14), day)
+    assert m.stored == [("NEW", True), ("OLD", True)]
+
+
+def test_minutes_keep_their_time(kite):
+    row = ["2026-12-24T09:15:00+0530", 100, 110, 95, 105, 1000]
+    cli = kite((0, {"candles": [row, ["2026-12-24T09:20:00+0530", *row[1:]]]}))
+    got = cli.minute_candles(1, date(2026, 12, 14), date(2026, 12, 24))
+    assert [g[0] for g in got] == ["2026-12-24T09:15:00+05:30", "2026-12-24T09:20:00+05:30"]
+    assert "5minute" in cli.calls()[0]

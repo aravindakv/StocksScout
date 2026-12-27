@@ -31,7 +31,7 @@ Contract tests skip themselves if `kite` is not installed.
 | Test | What would happen without it |
 |---|---|
 | `test_no_look_ahead` | A formula peeks into the future, and every backtest lies |
-| `test_only_four_read_commands_can_run` | A later change gives the collector the ability to trade |
+| `test_only_five_read_commands_can_run` | A later change gives the collector the ability to trade |
 | `test_nothing_is_sent_without_the_exact_words` | A stray click buys shares |
 | `test_lost_answer_stops_the_rest_and_is_settled_by_the_tag` | A broken connection buys twice |
 | `test_more_than_you_hold_cannot_be_sold` | A sale without shares ends in an auction with a penalty |

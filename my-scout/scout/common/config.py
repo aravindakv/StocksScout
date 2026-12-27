@@ -1,4 +1,3 @@
-
 """Settings shared by every service. Values come from environment variables only."""
 
 from pydantic import Field

@@ -55,6 +55,9 @@ class Api(BaseHTTPRequestHandler):
         Api.seen.append((url.path, parse_qs(url.query)))
         if Api.error:
             body = {"status": "error", "message": "test", "error_type": Api.error, "data": None}
+        elif url.path.endswith("/5minute"):
+            rows = [[f"2026-12-17T09:{m}:00+0530", 100, 110, 95, 105.5, 10] for m in (15, 20)]
+            body = {"status": "success", "data": {"candles": rows}}
         elif url.path.startswith("/instruments/historical/"):
             body = {
                 "status": "success",

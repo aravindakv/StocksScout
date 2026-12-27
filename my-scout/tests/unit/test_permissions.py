@@ -29,6 +29,7 @@ EXPECTED = {
     "GET /api/holdings": P.HOLDINGS_READ,
     "GET /api/system": P.SYSTEM_READ,
     "GET /api/quotes": P.SCREENS_RUN,
+    "GET /api/chart/{symbol}": P.SCREENS_RUN,
     "POST /api/advice": P.ADVICE_READ,
     "POST /api/advice/explain": P.ADVICE_READ,
     "POST /api/advice/backtest": P.ADVICE_READ,

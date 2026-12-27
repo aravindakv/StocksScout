@@ -42,6 +42,7 @@ def require_internal(expected: str) -> Callable[..., Awaitable[None]]:
 
     return check
 
+
 def create_app(
     service: str,
     *,

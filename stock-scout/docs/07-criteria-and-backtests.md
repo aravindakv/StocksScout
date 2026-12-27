@@ -179,7 +179,7 @@ The backtest above asks: *does this strategy pick better stocks than the average
 
 | Where | What it tests |
 |---|---|
-| Below **Run a screen yourself**: enter a symbol, press **Test on the past** | The settings in the form, on one stock. It need not match today |
+| Under **One stock**: enter a symbol, press **Test these settings on it** | The settings in the form, on one stock. It need not match today |
 | Below a result: tick stocks, press **Test ticked stocks on the past** | The settings of that result, on up to 20 stocks |
 | The same button below **Suggestions** | The price rules behind the suggestions |
 | **Holdings**: **Test my holdings on the past** | The same rules, on what you hold |

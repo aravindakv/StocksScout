@@ -25,7 +25,8 @@ import re
 import subprocess
 import tempfile
 import time
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime
 from typing import Any, ClassVar
 
 import structlog
@@ -40,7 +41,7 @@ READ_COMMANDS = {
     ("market", "ohlc"),
     ("historical", "candles"),
 }
-Candle = tuple[str, float, float, float, float, int]
+Candle = tuple[str, float, float, float, float, int]  # the first part is a date, or a date with time
 
 
 class KiteError(Exception):
@@ -134,6 +135,19 @@ class KiteCli:
         )  # fmt: skip
         return clean_candles(payload["candles"])
 
+    def minute_candles(self, token: int, start: date, end: date) -> list[Candle]:
+        """Steps of five minutes. Kite gives at most 100 days of them in one request."""
+        self.historical_limit.wait()
+        payload = self._run(
+            ("historical", "candles"),
+            "--instrument-token", str(int(token)),
+            "--interval", "5minute",
+            "--from", f"{start:%Y-%m-%d} 00:00:00",
+            "--to", f"{end:%Y-%m-%d} 23:59:59",
+        )  # fmt: skip
+        # Kite writes +0530, the standard form is +05:30.
+        return clean_candles(payload["candles"], lambda t: datetime.fromisoformat(t).isoformat())
+
     def quotes(self, symbols: list[str]) -> list[dict[str, Any]]:
         """The latest prices of up to 1,000 stocks in one request. Kite allows one a second."""
         found: list[dict[str, Any]] = []
@@ -165,7 +179,7 @@ class KiteCli:
         return list(merged.values())
 
 
-def clean_candles(raw: list[list[Any]]) -> list[Candle]:
+def clean_candles(raw: list[list[Any]], stamp_of: Callable[[str], str] = lambda t: t[:10]) -> list[Candle]:
     """Keeps plausible candles in date order. A broken row is dropped and logged, not repaired."""
     good: dict[str, Candle] = {}
     for row in raw:
@@ -173,7 +187,7 @@ def clean_candles(raw: list[list[Any]]) -> list[Candle]:
         if None in (o, h, low, c) or not (0 < low <= h and o > 0 and c > 0):
             log.warning("bad_candle", row=row[:6])
             continue
-        good[stamp[:10]] = (stamp[:10], o, h, low, c, int(v or 0))
+        good[stamp_of(stamp)] = (stamp_of(stamp), o, h, low, c, int(v or 0))
     return [good[d] for d in sorted(good)]
 ```
 
@@ -208,13 +222,14 @@ import structlog
 from scout.collector.kite_cli import Candle, KiteCli, KiteError, LoginRequired
 from scout.common.resilience import CircuitOpenError
 from scout.common.service import configure_logging
-from scout_sdk.sample import demo_holdings, demo_universe
+from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
 
 log = structlog.get_logger()
 IST = ZoneInfo("Asia/Kolkata")
 WINDOW = timedelta(days=1999)  # Kite's limit for daily candles is 2,000 days per request
 OLDEST = date(1990, 1, 1)
 OVERLAP = timedelta(days=10)
+FIVE_SESSIONS = timedelta(days=10)  # five trading days, also with a long weekend in between
 
 
 def last_complete_day(now: datetime) -> date:
@@ -248,6 +263,12 @@ class Scout:
 
     def put_candles(self, symbol: str, mode: str, candles: list[Candle]) -> str:
         return self.call("PUT", "/candles", {"symbol": symbol, "mode": mode, "candles": candles})["status"]
+
+    def put_minutes(
+        self, symbol: str, first: date, last: date, bars: list[Candle], *, complete: bool
+    ) -> None:
+        body = {"symbol": symbol, "first": f"{first}", "last": f"{last}", "complete": complete, "bars": bars}
+        self.call("PUT", "/minutes", body)
 
 
 def from_environment() -> Scout:
@@ -287,6 +308,31 @@ def sync_symbol(kite: KiteCli, scout: Scout, state: dict[str, Any], end: date) -
     return "loaded in full"
 
 
+def last_minute_day(state: dict[str, Any]) -> date | None:
+    """The last day for which the final five-minute prices are stored."""
+    at = state.get("last_minute")
+    return datetime.fromisoformat(at).astimezone(IST).date() if at else None
+
+
+def sync_minutes(kite: KiteCli, scout: Scout, states: list[dict[str, Any]], end: date) -> int:
+    """The five-minute prices for the graphs of one day and five days. One request for each stock."""
+    behind = [s for s in states if (last_minute_day(s) or date.min) < end]
+    failed = 0
+    for n, s in enumerate(behind, 1):
+        first = end - FIVE_SESSIONS
+        try:
+            if bars := kite.minute_candles(s["instrument_token"], first, end):
+                scout.put_minutes(s["symbol"], first, end, bars, complete=True)
+        except (LoginRequired, CircuitOpenError):
+            raise
+        except (KiteError, httpx.HTTPError) as exc:
+            log.error("minutes_failed", symbol=s["symbol"], error=str(exc))
+            failed += 1
+        if n % 25 == 0 or n == len(behind):
+            log.info("progress_minutes", done=n, of=len(behind), failed=failed)
+    return failed
+
+
 def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
     kite.check_session()
     wanted, listed = read_universe(universe), kite.nse_equities()
@@ -320,7 +366,9 @@ def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
             log.info(
                 "progress", done=n, of=len(states), **{k.replace(" ", "_"): v for k, v in outcomes.items()}
             )
-    return 1 if outcomes.get("failed", 0) > len(states) * 0.05 else 0
+    # Last, because screens and suggestions do not need it.
+    failed = sync_minutes(kite, scout, states, end)
+    return 1 if max(outcomes.get("failed", 0), failed) > len(states) * 0.05 else 0
 
 
 def load_demo(scout: Scout) -> int:
@@ -330,6 +378,14 @@ def load_demo(scout: Scout) -> int:
     )
     for symbol, _, _, candles in universe:
         scout.put_candles(symbol, "replace", candles)
+        bars = demo_minutes(candles)
+        scout.put_minutes(
+            symbol,
+            date.fromisoformat(candles[-5][0]),
+            date.fromisoformat(candles[-1][0]),
+            bars,
+            complete=True,
+        )
     scout.call("PUT", "/holdings", demo_holdings(universe))
     log.info("demo_loaded", stocks=len(universe))
     return 0
@@ -430,7 +486,8 @@ Live prices during the day:
   scripts/live.sh --every 60
   scripts/live.sh --demo        one round of invented prices, no Kite needed
 
-It only reads. Stop it with Ctrl+C at any time.
+It starts by asking for the hours of today that it missed, so that the graph of today has no hole. It
+only reads. Stop it with Ctrl+C at any time.
 """
 
 import argparse
@@ -438,7 +495,7 @@ import os
 import random
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from datetime import time as clock
 from typing import Any
 
@@ -446,7 +503,7 @@ import httpx
 import structlog
 
 from scout.collector.kite_cli import KiteCli, KiteError, LoginRequired
-from scout.collector.sync import IST, Scout, explain_errors, from_environment
+from scout.collector.sync import IST, Scout, explain_errors, from_environment, last_minute_day
 from scout.common.resilience import CircuitOpenError
 from scout.common.service import configure_logging
 
@@ -458,29 +515,62 @@ def market_open(now: datetime) -> bool:
     return now.weekday() < 5 and clock(9, 15) <= now.time() <= clock(15, 31)
 
 
-def one_round(kite: KiteCli, scout: Scout, symbols: list[str], now: datetime) -> int:
-    quotes = kite.quotes(symbols)
-    if quotes:
-        scout.call("PUT", "/quotes", [q | {"at": now.isoformat()} for q in quotes])
-    return len(quotes)
+class Rounds:
+    """Asks for all prices, again and again. On a public holiday Kite repeats the last ones. Prices
+    therefore count for the graph of today only after one of them has changed."""
+
+    def __init__(self, kite: KiteCli, scout: Scout, symbols: list[str]) -> None:
+        self.kite, self.scout, self.symbols = kite, scout, symbols
+        self.first: dict[str, float] = {}
+        self.trading = False
+
+    def one(self, now: datetime) -> int:
+        quotes = self.kite.quotes(self.symbols)
+        self.trading = self.trading or any(
+            self.first.get(q["symbol"], q["price"]) != q["price"] for q in quotes
+        )
+        self.first = self.first or {q["symbol"]: q["price"] for q in quotes}
+        if quotes:
+            now_ = {"at": now.isoformat(), "trading": self.trading}
+            self.scout.call("PUT", "/quotes", [q | now_ for q in quotes])
+        return len(quotes)
+
+
+def fill_gap(kite: KiteCli, scout: Scout, missing: list[dict[str, Any]], today: date, seconds: float) -> None:
+    """Brings the five-minute prices of today for as many stocks as fit into the pause between two rounds."""
+    until = time.monotonic() + seconds
+    while missing and time.monotonic() < until:
+        s = missing.pop(0)
+        try:
+            if bars := kite.minute_candles(s["instrument_token"], today, today):
+                scout.put_minutes(s["symbol"], today, today, bars, complete=False)
+        except LoginRequired:
+            raise
+        except (KiteError, CircuitOpenError, httpx.HTTPError) as exc:
+            log.warning("gap_not_filled", symbol=s["symbol"], error=str(exc)[:200])
 
 
 def run(
     kite: KiteCli, scout: Scout, every: float,
     now: Callable[[], datetime] = lambda: datetime.now(IST), sleep: Callable[[float], None] = time.sleep,
 ) -> int:  # fmt: skip
-    if not market_open(now()):
+    begun = now()
+    if not market_open(begun):
         log.info("market_closed", hint="live prices exist from 09:15 to 15:30, Monday to Friday")
         return 0
-    symbols = [s["symbol"] for s in scout.call("GET", "/sync-state")]
-    if not symbols:
+    states = scout.call("GET", "/sync-state")
+    if not states:
         log.error("no_stocks", hint="run scripts/sync.sh first")
         return 1
     kite.check_session()
+    today = begun.date()
+    missing = [s for s in states if last_minute_day(s) != today] if begun.time() >= clock(9, 20) else []
+    prices = Rounds(kite, scout, [s["symbol"] for s in states])
     rounds = 0
     while market_open(now()):
+        started = time.monotonic()
         try:
-            count = one_round(kite, scout, symbols, now())
+            count = prices.one(now())
             rounds += 1
             if rounds == 1 or rounds % 20 == 0:
                 log.info("live_prices", stocks=count, rounds=rounds)
@@ -488,7 +578,9 @@ def run(
             raise
         except (KiteError, CircuitOpenError, httpx.HTTPError) as exc:  # the next round may work again
             log.warning("round_failed", error=str(exc)[:200])
-        sleep(every)
+        if prices.trading:
+            fill_gap(kite, scout, missing, today, every * 0.8)
+        sleep(max(0, every - (time.monotonic() - started)))
     log.info("market_closed", rounds=rounds)
     return 0
 
@@ -971,7 +1063,14 @@ import pytest
 
 from scout.collector import kite_cli, sync
 from scout.collector.kite_cli import KiteCli, KiteError, LoginRequired, clean_candles
-from scout.collector.sync import IST, full_history, last_complete_day, read_universe, sync_symbol
+from scout.collector.sync import (
+    IST,
+    full_history,
+    last_complete_day,
+    read_universe,
+    sync_minutes,
+    sync_symbol,
+)
 
 
 @pytest.fixture
@@ -1133,6 +1232,44 @@ def test_universe_file_format(tmp_path):
     )
     assert read_universe(p) == ["INFY", "M&M"]
     assert len(read_universe(sync.pathlib.Path("data/universe.csv"))) >= 25
+
+
+# ---------- prices within the day ----------
+class Minutes:
+    """Kite and Stock Scout in one, for the five-minute prices."""
+
+    def __init__(self, bars=(("2026-12-24T09:15:00+05:30", 1, 1, 1, 1, 1),), fail=()):
+        self.bars, self.fail, self.asked, self.stored = list(bars), fail, [], []
+
+    def minute_candles(self, token, start, end):
+        self.asked.append((token, start, end))
+        if token in self.fail:
+            raise KiteError("busy")
+        return self.bars
+
+    def put_minutes(self, symbol, first, last, bars, *, complete):
+        self.stored.append((symbol, complete))
+
+
+def test_minutes_are_fetched_only_for_stocks_that_need_them():
+    m, day = Minutes(fail=(3,)), date(2026, 12, 24)
+    states = [
+        {"symbol": "NEW", "instrument_token": 1, "last_minute": None},
+        {"symbol": "DONE", "instrument_token": 2, "last_minute": "2026-12-24T09:55:00+00:00"},
+        {"symbol": "BUSY", "instrument_token": 3, "last_minute": "2026-12-23T09:55:00+00:00"},
+        {"symbol": "OLD", "instrument_token": 4, "last_minute": "2026-12-23T09:55:00+00:00"},
+    ]
+    assert sync_minutes(m, m, states, day) == 1  # one failed, and the next one still came
+    assert [a[0] for a in m.asked] == [1, 3, 4] and m.asked[0][1:] == (date(2026, 12, 14), day)
+    assert m.stored == [("NEW", True), ("OLD", True)]
+
+
+def test_minutes_keep_their_time(kite):
+    row = ["2026-12-24T09:15:00+0530", 100, 110, 95, 105, 1000]
+    cli = kite((0, {"candles": [row, ["2026-12-24T09:20:00+0530", *row[1:]]]}))
+    got = cli.minute_candles(1, date(2026, 12, 14), date(2026, 12, 24))
+    assert [g[0] for g in got] == ["2026-12-24T09:15:00+05:30", "2026-12-24T09:20:00+05:30"]
+    assert "5minute" in cli.calls()[0]
 ```
 
 
@@ -1152,7 +1289,11 @@ OPEN = datetime(2026, 12, 24, 15, 30, tzinfo=IST)
 
 class Kite:
     def __init__(self, *answers):
-        self.answers = list(answers)
+        self.answers, self.gaps = list(answers), []
+
+    def minute_candles(self, token, start, end):
+        self.gaps.append(token)
+        return [("2026-12-24T09:15:00+05:30", 1, 1, 1, 1, 1)]
 
     def check_session(self):
         pass
@@ -1166,12 +1307,15 @@ class Kite:
 
 class Scout:
     def __init__(self):
-        self.sent = []
+        self.sent, self.minutes = [], []
 
     def call(self, method, path, body=None):
         if path == "/sync-state":
-            return [{"symbol": "A"}]
+            return [{"symbol": "A", "instrument_token": 7, "last_minute": None}]
         self.sent.append(body)
+
+    def put_minutes(self, symbol, first, last, bars, *, complete):
+        self.minutes.append((symbol, first, last, complete))
 
 
 def clock(start=OPEN, step=30):
@@ -1215,6 +1359,24 @@ def test_a_lost_session_ends_it():
 
 def test_nothing_is_asked_when_the_market_is_closed():
     assert run(Kite(AssertionError()), Scout(), 30, clock(OPEN.replace(hour=20)), lambda _: None) == 0
+
+
+def test_prices_count_for_the_graph_only_when_the_market_moves():
+    scout, higher = Scout(), QUOTE | {"price": 1.1}
+    run(Kite([QUOTE], [QUOTE], [higher], [higher]), scout, 30, clock(OPEN.replace(minute=26)), lambda _: None)
+    assert [s[0]["trading"] for s in scout.sent] == [False, False, True, True]
+    holiday = Scout()  # Kite repeats the last price all day
+    kite = Kite(*[[QUOTE]] * 5)
+    run(kite, holiday, 30, clock(OPEN.replace(minute=26)), lambda _: None)
+    assert not any(s[0]["trading"] for s in holiday.sent) and holiday.minutes == [] == kite.gaps
+
+
+def test_the_hours_before_the_start_are_filled_once():
+    scout, higher = Scout(), QUOTE | {"price": 1.1}
+    kite = Kite([QUOTE], [higher], [QUOTE], [higher])
+    run(kite, scout, 30, clock(OPEN.replace(hour=11)), lambda _: None)
+    day = OPEN.date()
+    assert kite.gaps == [7] and scout.minutes == [("A", day, day, False)]
 ```
 
 
@@ -1424,6 +1586,9 @@ class Api(BaseHTTPRequestHandler):
         Api.seen.append((url.path, parse_qs(url.query)))
         if Api.error:
             body = {"status": "error", "message": "test", "error_type": Api.error, "data": None}
+        elif url.path.endswith("/5minute"):
+            rows = [[f"2026-12-17T09:{m}:00+0530", 100, 110, 95, 105.5, 10] for m in (15, 20)]
+            body = {"status": "success", "data": {"candles": rows}}
         elif url.path.startswith("/instruments/historical/"):
             body = {
                 "status": "success",
@@ -1539,6 +1704,12 @@ def test_candles(kite):
     assert query["from"] == ["2026-12-01 00:00:00"] and query["to"] == ["2026-12-17 23:59:59"]
 
 
+def test_candles_of_five_minutes(kite):
+    got = kite.minute_candles(408065, date(2026, 12, 7), date(2026, 12, 17))
+    assert [g[0] for g in got] == ["2026-12-17T09:15:00+05:30", "2026-12-17T09:20:00+05:30"]
+    assert Api.seen[-1][0] == "/instruments/historical/408065/5minute"
+
+
 def test_holdings_and_session_check(kite):
     assert kite.holdings()[0]["quantity"] == 1001
     kite.check_session()
@@ -1588,7 +1759,9 @@ def test_live_prices(kite):
 .venv/bin/python -m pytest -q tests/unit/test_collector.py tests/unit/test_live.py tests/unit/test_accounts.py tests/unit/test_news.py tests/contract/test_kite_cli.py
 ```
 
-Expected: `50 passed`. No login is needed. If some are `skipped`, `kite` is not installed or not found.
+Expected: `55 passed`. No login is needed. If some are `skipped`, `kite` is not installed or not found.
+
+A stock that was synced has five-minute prices for the graphs of one day and five days, too. `live.sh` keeps today's graph moving, and asks first for the hours that it missed.
 
 ## Try it with your account
 

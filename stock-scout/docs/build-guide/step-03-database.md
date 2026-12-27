@@ -362,6 +362,25 @@ alter table agents.jobs add column is_owner boolean not null default false;
 ```
 
 
+**`db/migrations/006_prices_within_the_day.sql`**
+
+```sql
+-- Prices in steps of five minutes, for the graphs of one day and five days. Kept for about two weeks.
+create table marketdata.minutes (
+    symbol  text not null references marketdata.instruments(symbol) on delete cascade,
+    at      timestamptz not null,
+    open    double precision not null,
+    high    double precision not null,
+    low     double precision not null,
+    close   double precision not null check (close > 0),
+    volume  bigint,                          -- unknown while the price comes from the live program
+    live    boolean not null default false,  -- true: put together today, to be replaced after the close
+    primary key (symbol, at)
+);
+alter table marketdata.minutes owner to marketdata;
+```
+
+
 The tests start with an empty database each time:
 
 **`tests/integration/conftest.py`**
@@ -478,7 +497,7 @@ def run(argv: list[str], env: dict[str, str]) -> int:
 
 
 def load() -> None:
-    from scout_sdk.sample import demo_holdings, demo_universe
+    from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
 
     stocks = demo_universe(date.today(), 60)
     url = f"http://127.0.0.1:{PORTS['marketdata']}/v1"
@@ -488,6 +507,8 @@ def load() -> None:
         for s, _, _, rows in stocks:
             body = {"symbol": s, "mode": "replace", "candles": rows}
             c.put(f"{url}/candles", json=body).raise_for_status()
+            days = {"symbol": s, "first": rows[-5][0], "last": rows[-1][0], "bars": demo_minutes(rows)}
+            c.put(f"{url}/minutes", json=days).raise_for_status()
         c.put(f"{url}/holdings", json=demo_holdings(stocks)).raise_for_status()
     print(f"loaded {len(stocks)} invented stocks")
 

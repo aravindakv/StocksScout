@@ -39,7 +39,7 @@ def run(argv: list[str], env: dict[str, str]) -> int:
 
 
 def load() -> None:
-    from scout_sdk.sample import demo_holdings, demo_universe
+    from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
 
     stocks = demo_universe(date.today(), 60)
     url = f"http://127.0.0.1:{PORTS['marketdata']}/v1"
@@ -49,6 +49,8 @@ def load() -> None:
         for s, _, _, rows in stocks:
             body = {"symbol": s, "mode": "replace", "candles": rows}
             c.put(f"{url}/candles", json=body).raise_for_status()
+            days = {"symbol": s, "first": rows[-5][0], "last": rows[-1][0], "bars": demo_minutes(rows)}
+            c.put(f"{url}/minutes", json=days).raise_for_status()
         c.put(f"{url}/holdings", json=demo_holdings(stocks)).raise_for_status()
     print(f"loaded {len(stocks)} invented stocks")
 

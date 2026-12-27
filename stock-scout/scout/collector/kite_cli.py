@@ -12,7 +12,8 @@ import re
 import subprocess
 import tempfile
 import time
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime
 from typing import Any, ClassVar
 
 import structlog
@@ -27,7 +28,7 @@ READ_COMMANDS = {
     ("market", "ohlc"),
     ("historical", "candles"),
 }
-Candle = tuple[str, float, float, float, float, int]
+Candle = tuple[str, float, float, float, float, int]  # the first part is a date, or a date with time
 
 
 class KiteError(Exception):
@@ -121,6 +122,19 @@ class KiteCli:
         )  # fmt: skip
         return clean_candles(payload["candles"])
 
+    def minute_candles(self, token: int, start: date, end: date) -> list[Candle]:
+        """Steps of five minutes. Kite gives at most 100 days of them in one request."""
+        self.historical_limit.wait()
+        payload = self._run(
+            ("historical", "candles"),
+            "--instrument-token", str(int(token)),
+            "--interval", "5minute",
+            "--from", f"{start:%Y-%m-%d} 00:00:00",
+            "--to", f"{end:%Y-%m-%d} 23:59:59",
+        )  # fmt: skip
+        # Kite writes +0530, the standard form is +05:30.
+        return clean_candles(payload["candles"], lambda t: datetime.fromisoformat(t).isoformat())
+
     def quotes(self, symbols: list[str]) -> list[dict[str, Any]]:
         """The latest prices of up to 1,000 stocks in one request. Kite allows one a second."""
         found: list[dict[str, Any]] = []
@@ -152,7 +166,7 @@ class KiteCli:
         return list(merged.values())
 
 
-def clean_candles(raw: list[list[Any]]) -> list[Candle]:
+def clean_candles(raw: list[list[Any]], stamp_of: Callable[[str], str] = lambda t: t[:10]) -> list[Candle]:
     """Keeps plausible candles in date order. A broken row is dropped and logged, not repaired."""
     good: dict[str, Candle] = {}
     for row in raw:
@@ -160,5 +174,5 @@ def clean_candles(raw: list[list[Any]]) -> list[Candle]:
         if None in (o, h, low, c) or not (0 < low <= h and o > 0 and c > 0):
             log.warning("bad_candle", row=row[:6])
             continue
-        good[stamp[:10]] = (stamp[:10], o, h, low, c, int(v or 0))
+        good[stamp_of(stamp)] = (stamp_of(stamp), o, h, low, c, int(v or 0))
     return [good[d] for d in sorted(good)]

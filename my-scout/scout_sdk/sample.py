@@ -40,6 +40,26 @@ def demo_universe(end: date, count: int = 60, sessions: int = 1600) -> list[Demo
     ]
 
 
+def demo_minutes(candles: list[Candle], days: int = 5) -> list[Candle]:
+    """Steps of five minutes for the last days, which begin and end like the candles of those days."""
+    bars: list[Candle] = []
+    for day, o, h, lo, c, v in candles[-days:]:
+        rng = np.random.default_rng(int(o * 100))
+        steps = rng.standard_normal(75).cumsum()
+        steps -= np.linspace(0, steps[-1], 75)  # back to zero at the end, so the day closes where it should
+        path = np.linspace(o, c, 76)
+        path[1:] = np.clip(path[1:] + steps / (np.abs(steps).max() or 1) * (h - lo) * 0.45, lo, h)
+        starts = pd.date_range(f"{day} 09:15", periods=75, freq="5min", tz="Asia/Kolkata")
+        share = rng.dirichlet(np.linspace(2, 1, 75)) * v
+        for i, at in enumerate(starts):
+            a, b = float(path[i]), float(path[i + 1])
+            top, low = min(h, max(a, b) * 1.0005), max(lo, min(a, b) * 0.9995)
+            bars.append(
+                (at.isoformat(), round(a, 2), round(top, 2), round(low, 2), round(b, 2), int(share[i]))
+            )
+    return bars
+
+
 def demo_holdings(universe: list[DemoStock]) -> list[dict[str, Any]]:
     return [
         {

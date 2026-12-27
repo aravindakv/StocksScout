@@ -146,6 +146,7 @@ __pycache__/
 build/
 *.egg-info/
 backups/
+old-files/
 ```
 
 
@@ -162,4 +163,4 @@ docker compose version && python3.13 --version && kite --version
 .venv/bin/python -m pytest -q
 ```
 
-With the unpacked zip, the tests end with a line like `370 passed, 27 skipped, 82 deselected`, after one to two minutes. The skipped ones need the real `kite` and `claude` commands (guides 05 and 18).
+With the unpacked zip, the tests end with a line like `395 passed, 28 skipped, 86 deselected`, after one to two minutes. The skipped ones need the real `kite` and `claude` commands (guides 05 and 18).

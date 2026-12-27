@@ -11,7 +11,11 @@ OPEN = datetime(2026, 12, 24, 15, 30, tzinfo=IST)
 
 class Kite:
     def __init__(self, *answers):
-        self.answers = list(answers)
+        self.answers, self.gaps = list(answers), []
+
+    def minute_candles(self, token, start, end):
+        self.gaps.append(token)
+        return [("2026-12-24T09:15:00+05:30", 1, 1, 1, 1, 1)]
 
     def check_session(self):
         pass
@@ -25,12 +29,15 @@ class Kite:
 
 class Scout:
     def __init__(self):
-        self.sent = []
+        self.sent, self.minutes = [], []
 
     def call(self, method, path, body=None):
         if path == "/sync-state":
-            return [{"symbol": "A"}]
+            return [{"symbol": "A", "instrument_token": 7, "last_minute": None}]
         self.sent.append(body)
+
+    def put_minutes(self, symbol, first, last, bars, *, complete):
+        self.minutes.append((symbol, first, last, complete))
 
 
 def clock(start=OPEN, step=30):
@@ -74,3 +81,21 @@ def test_a_lost_session_ends_it():
 
 def test_nothing_is_asked_when_the_market_is_closed():
     assert run(Kite(AssertionError()), Scout(), 30, clock(OPEN.replace(hour=20)), lambda _: None) == 0
+
+
+def test_prices_count_for_the_graph_only_when_the_market_moves():
+    scout, higher = Scout(), QUOTE | {"price": 1.1}
+    run(Kite([QUOTE], [QUOTE], [higher], [higher]), scout, 30, clock(OPEN.replace(minute=26)), lambda _: None)
+    assert [s[0]["trading"] for s in scout.sent] == [False, False, True, True]
+    holiday = Scout()  # Kite repeats the last price all day
+    kite = Kite(*[[QUOTE]] * 5)
+    run(kite, holiday, 30, clock(OPEN.replace(minute=26)), lambda _: None)
+    assert not any(s[0]["trading"] for s in holiday.sent) and holiday.minutes == [] == kite.gaps
+
+
+def test_the_hours_before_the_start_are_filled_once():
+    scout, higher = Scout(), QUOTE | {"price": 1.1}
+    kite = Kite([QUOTE], [higher], [QUOTE], [higher])
+    run(kite, scout, 30, clock(OPEN.replace(hour=11)), lambda _: None)
+    day = OPEN.date()
+    assert kite.gaps == [7] and scout.minutes == [("A", day, day, False)]

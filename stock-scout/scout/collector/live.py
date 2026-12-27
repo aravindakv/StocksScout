@@ -4,7 +4,8 @@
   scripts/live.sh --every 60
   scripts/live.sh --demo        one round of invented prices, no Kite needed
 
-It only reads. Stop it with Ctrl+C at any time.
+It starts by asking for the hours of today that it missed, so that the graph of today has no hole. It
+only reads. Stop it with Ctrl+C at any time.
 """
 
 import argparse
@@ -12,7 +13,7 @@ import os
 import random
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from datetime import time as clock
 from typing import Any
 
@@ -20,7 +21,7 @@ import httpx
 import structlog
 
 from scout.collector.kite_cli import KiteCli, KiteError, LoginRequired
-from scout.collector.sync import IST, Scout, explain_errors, from_environment
+from scout.collector.sync import IST, Scout, explain_errors, from_environment, last_minute_day
 from scout.common.resilience import CircuitOpenError
 from scout.common.service import configure_logging
 
@@ -32,29 +33,62 @@ def market_open(now: datetime) -> bool:
     return now.weekday() < 5 and clock(9, 15) <= now.time() <= clock(15, 31)
 
 
-def one_round(kite: KiteCli, scout: Scout, symbols: list[str], now: datetime) -> int:
-    quotes = kite.quotes(symbols)
-    if quotes:
-        scout.call("PUT", "/quotes", [q | {"at": now.isoformat()} for q in quotes])
-    return len(quotes)
+class Rounds:
+    """Asks for all prices, again and again. On a public holiday Kite repeats the last ones. Prices
+    therefore count for the graph of today only after one of them has changed."""
+
+    def __init__(self, kite: KiteCli, scout: Scout, symbols: list[str]) -> None:
+        self.kite, self.scout, self.symbols = kite, scout, symbols
+        self.first: dict[str, float] = {}
+        self.trading = False
+
+    def one(self, now: datetime) -> int:
+        quotes = self.kite.quotes(self.symbols)
+        self.trading = self.trading or any(
+            self.first.get(q["symbol"], q["price"]) != q["price"] for q in quotes
+        )
+        self.first = self.first or {q["symbol"]: q["price"] for q in quotes}
+        if quotes:
+            now_ = {"at": now.isoformat(), "trading": self.trading}
+            self.scout.call("PUT", "/quotes", [q | now_ for q in quotes])
+        return len(quotes)
+
+
+def fill_gap(kite: KiteCli, scout: Scout, missing: list[dict[str, Any]], today: date, seconds: float) -> None:
+    """Brings the five-minute prices of today for as many stocks as fit into the pause between two rounds."""
+    until = time.monotonic() + seconds
+    while missing and time.monotonic() < until:
+        s = missing.pop(0)
+        try:
+            if bars := kite.minute_candles(s["instrument_token"], today, today):
+                scout.put_minutes(s["symbol"], today, today, bars, complete=False)
+        except LoginRequired:
+            raise
+        except (KiteError, CircuitOpenError, httpx.HTTPError) as exc:
+            log.warning("gap_not_filled", symbol=s["symbol"], error=str(exc)[:200])
 
 
 def run(
     kite: KiteCli, scout: Scout, every: float,
     now: Callable[[], datetime] = lambda: datetime.now(IST), sleep: Callable[[float], None] = time.sleep,
 ) -> int:  # fmt: skip
-    if not market_open(now()):
+    begun = now()
+    if not market_open(begun):
         log.info("market_closed", hint="live prices exist from 09:15 to 15:30, Monday to Friday")
         return 0
-    symbols = [s["symbol"] for s in scout.call("GET", "/sync-state")]
-    if not symbols:
+    states = scout.call("GET", "/sync-state")
+    if not states:
         log.error("no_stocks", hint="run scripts/sync.sh first")
         return 1
     kite.check_session()
+    today = begun.date()
+    missing = [s for s in states if last_minute_day(s) != today] if begun.time() >= clock(9, 20) else []
+    prices = Rounds(kite, scout, [s["symbol"] for s in states])
     rounds = 0
     while market_open(now()):
+        started = time.monotonic()
         try:
-            count = one_round(kite, scout, symbols, now())
+            count = prices.one(now())
             rounds += 1
             if rounds == 1 or rounds % 20 == 0:
                 log.info("live_prices", stocks=count, rounds=rounds)
@@ -62,7 +96,9 @@ def run(
             raise
         except (KiteError, CircuitOpenError, httpx.HTTPError) as exc:  # the next round may work again
             log.warning("round_failed", error=str(exc)[:200])
-        sleep(every)
+        if prices.trading:
+            fill_gap(kite, scout, missing, today, every * 0.8)
+        sleep(max(0, every - (time.monotonic() - started)))
     log.info("market_closed", rounds=rounds)
     return 0
 

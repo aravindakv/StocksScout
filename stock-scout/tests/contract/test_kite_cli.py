@@ -20,6 +20,12 @@ def test_candles(kite):
     assert query["from"] == ["2026-12-01 00:00:00"] and query["to"] == ["2026-12-17 23:59:59"]
 
 
+def test_candles_of_five_minutes(kite):
+    got = kite.minute_candles(408065, date(2026, 12, 7), date(2026, 12, 17))
+    assert [g[0] for g in got] == ["2026-12-17T09:15:00+05:30", "2026-12-17T09:20:00+05:30"]
+    assert Api.seen[-1][0] == "/instruments/historical/408065/5minute"
+
+
 def test_holdings_and_session_check(kite):
     assert kite.holdings()[0]["quantity"] == 1001
     kite.check_session()

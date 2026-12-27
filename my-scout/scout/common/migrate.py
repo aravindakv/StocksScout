@@ -1,4 +1,3 @@
-
 """Applies db/migrations/*.sql once each, in name order, under an advisory lock.
 
 Run it as the database owner before the services start:  python -m scout.common.migrate

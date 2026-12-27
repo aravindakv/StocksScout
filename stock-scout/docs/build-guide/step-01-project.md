@@ -101,6 +101,7 @@ __pycache__/
 build/
 *.egg-info/
 backups/
+old-files/
 ```
 
 

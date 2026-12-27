@@ -13,6 +13,8 @@ scripts/live.sh
 
 It asks Kite for the prices of all your stocks every 30 seconds, and stops when the market closes. One request covers 1,000 stocks. While it runs, tables show "Now, today", suggestions and plans use the live price, and you can use fields such as `live_change_pct` as criteria.
 
+The graphs of one day and five days move along, and renew themselves every minute (guide 10). If you start `live.sh` in the middle of the day, it asks for the hours before in its pauses, a few stocks at a time.
+
 A price older than ten minutes is no longer treated as live. The columns then disappear, instead of showing an old price.
 
 **`scout/collector/live.py`**
@@ -24,7 +26,8 @@ A price older than ten minutes is no longer treated as live. The columns then di
   scripts/live.sh --every 60
   scripts/live.sh --demo        one round of invented prices, no Kite needed
 
-It only reads. Stop it with Ctrl+C at any time.
+It starts by asking for the hours of today that it missed, so that the graph of today has no hole. It
+only reads. Stop it with Ctrl+C at any time.
 """
 
 import argparse
@@ -32,7 +35,7 @@ import os
 import random
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from datetime import time as clock
 from typing import Any
 
@@ -40,7 +43,7 @@ import httpx
 import structlog
 
 from scout.collector.kite_cli import KiteCli, KiteError, LoginRequired
-from scout.collector.sync import IST, Scout, explain_errors, from_environment
+from scout.collector.sync import IST, Scout, explain_errors, from_environment, last_minute_day
 from scout.common.resilience import CircuitOpenError
 from scout.common.service import configure_logging
 
@@ -52,29 +55,62 @@ def market_open(now: datetime) -> bool:
     return now.weekday() < 5 and clock(9, 15) <= now.time() <= clock(15, 31)
 
 
-def one_round(kite: KiteCli, scout: Scout, symbols: list[str], now: datetime) -> int:
-    quotes = kite.quotes(symbols)
-    if quotes:
-        scout.call("PUT", "/quotes", [q | {"at": now.isoformat()} for q in quotes])
-    return len(quotes)
+class Rounds:
+    """Asks for all prices, again and again. On a public holiday Kite repeats the last ones. Prices
+    therefore count for the graph of today only after one of them has changed."""
+
+    def __init__(self, kite: KiteCli, scout: Scout, symbols: list[str]) -> None:
+        self.kite, self.scout, self.symbols = kite, scout, symbols
+        self.first: dict[str, float] = {}
+        self.trading = False
+
+    def one(self, now: datetime) -> int:
+        quotes = self.kite.quotes(self.symbols)
+        self.trading = self.trading or any(
+            self.first.get(q["symbol"], q["price"]) != q["price"] for q in quotes
+        )
+        self.first = self.first or {q["symbol"]: q["price"] for q in quotes}
+        if quotes:
+            now_ = {"at": now.isoformat(), "trading": self.trading}
+            self.scout.call("PUT", "/quotes", [q | now_ for q in quotes])
+        return len(quotes)
+
+
+def fill_gap(kite: KiteCli, scout: Scout, missing: list[dict[str, Any]], today: date, seconds: float) -> None:
+    """Brings the five-minute prices of today for as many stocks as fit into the pause between two rounds."""
+    until = time.monotonic() + seconds
+    while missing and time.monotonic() < until:
+        s = missing.pop(0)
+        try:
+            if bars := kite.minute_candles(s["instrument_token"], today, today):
+                scout.put_minutes(s["symbol"], today, today, bars, complete=False)
+        except LoginRequired:
+            raise
+        except (KiteError, CircuitOpenError, httpx.HTTPError) as exc:
+            log.warning("gap_not_filled", symbol=s["symbol"], error=str(exc)[:200])
 
 
 def run(
     kite: KiteCli, scout: Scout, every: float,
     now: Callable[[], datetime] = lambda: datetime.now(IST), sleep: Callable[[float], None] = time.sleep,
 ) -> int:  # fmt: skip
-    if not market_open(now()):
+    begun = now()
+    if not market_open(begun):
         log.info("market_closed", hint="live prices exist from 09:15 to 15:30, Monday to Friday")
         return 0
-    symbols = [s["symbol"] for s in scout.call("GET", "/sync-state")]
-    if not symbols:
+    states = scout.call("GET", "/sync-state")
+    if not states:
         log.error("no_stocks", hint="run scripts/sync.sh first")
         return 1
     kite.check_session()
+    today = begun.date()
+    missing = [s for s in states if last_minute_day(s) != today] if begun.time() >= clock(9, 20) else []
+    prices = Rounds(kite, scout, [s["symbol"] for s in states])
     rounds = 0
     while market_open(now()):
+        started = time.monotonic()
         try:
-            count = one_round(kite, scout, symbols, now())
+            count = prices.one(now())
             rounds += 1
             if rounds == 1 or rounds % 20 == 0:
                 log.info("live_prices", stocks=count, rounds=rounds)
@@ -82,7 +118,9 @@ def run(
             raise
         except (KiteError, CircuitOpenError, httpx.HTTPError) as exc:  # the next round may work again
             log.warning("round_failed", error=str(exc)[:200])
-        sleep(every)
+        if prices.trading:
+            fill_gap(kite, scout, missing, today, every * 0.8)
+        sleep(max(0, every - (time.monotonic() - started)))
     log.info("market_closed", rounds=rounds)
     return 0
 
@@ -1179,7 +1217,11 @@ OPEN = datetime(2026, 12, 24, 15, 30, tzinfo=IST)
 
 class Kite:
     def __init__(self, *answers):
-        self.answers = list(answers)
+        self.answers, self.gaps = list(answers), []
+
+    def minute_candles(self, token, start, end):
+        self.gaps.append(token)
+        return [("2026-12-24T09:15:00+05:30", 1, 1, 1, 1, 1)]
 
     def check_session(self):
         pass
@@ -1193,12 +1235,15 @@ class Kite:
 
 class Scout:
     def __init__(self):
-        self.sent = []
+        self.sent, self.minutes = [], []
 
     def call(self, method, path, body=None):
         if path == "/sync-state":
-            return [{"symbol": "A"}]
+            return [{"symbol": "A", "instrument_token": 7, "last_minute": None}]
         self.sent.append(body)
+
+    def put_minutes(self, symbol, first, last, bars, *, complete):
+        self.minutes.append((symbol, first, last, complete))
 
 
 def clock(start=OPEN, step=30):
@@ -1242,6 +1287,24 @@ def test_a_lost_session_ends_it():
 
 def test_nothing_is_asked_when_the_market_is_closed():
     assert run(Kite(AssertionError()), Scout(), 30, clock(OPEN.replace(hour=20)), lambda _: None) == 0
+
+
+def test_prices_count_for_the_graph_only_when_the_market_moves():
+    scout, higher = Scout(), QUOTE | {"price": 1.1}
+    run(Kite([QUOTE], [QUOTE], [higher], [higher]), scout, 30, clock(OPEN.replace(minute=26)), lambda _: None)
+    assert [s[0]["trading"] for s in scout.sent] == [False, False, True, True]
+    holiday = Scout()  # Kite repeats the last price all day
+    kite = Kite(*[[QUOTE]] * 5)
+    run(kite, holiday, 30, clock(OPEN.replace(minute=26)), lambda _: None)
+    assert not any(s[0]["trading"] for s in holiday.sent) and holiday.minutes == [] == kite.gaps
+
+
+def test_the_hours_before_the_start_are_filled_once():
+    scout, higher = Scout(), QUOTE | {"price": 1.1}
+    kite = Kite([QUOTE], [higher], [QUOTE], [higher])
+    run(kite, scout, 30, clock(OPEN.replace(hour=11)), lambda _: None)
+    day = OPEN.date()
+    assert kite.gaps == [7] and scout.minutes == [("A", day, day, False)]
 ```
 
 
@@ -1401,10 +1464,19 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import ValidationError
 
-from scout.common.contracts import Accounts, HeadlineLabel, Instrument, NewsItem, Quote
+from scout.common.contracts import (
+    Accounts,
+    CandleBatch,
+    HeadlineLabel,
+    Instrument,
+    MinuteBatch,
+    NewsItem,
+    Quote,
+)
 from scout.common.db import make_pool
+from scout.marketdata import charts, today
 from scout.marketdata import repository as repo
-from scout.marketdata import today
+from scout_sdk.sample import demo_candles, demo_minutes
 
 pytestmark = pytest.mark.integration
 NOW = datetime.now(UTC)
@@ -1417,7 +1489,7 @@ async def pool(url):
             p, [Instrument(symbol=s, instrument_token=i) for i, s in enumerate("AB")]
         )
         async with p.connection() as c:
-            await c.execute("truncate quotes, accounts, news")
+            await c.execute("truncate quotes, accounts, news, minutes, candles, features")
         yield p
 
 
@@ -1472,6 +1544,61 @@ async def test_each_headline_is_read_once(pool):
 def test_links_that_could_do_harm_are_refused(url):
     with pytest.raises(ValidationError):
         NewsItem(symbol="A", title="abc", url=url, source="t", published=NOW)
+
+
+# ---------- graphs ----------
+DAY = datetime(2026, 12, 24, 11, 2, tzinfo=charts.IST)
+
+
+def live(price, minutes=0, symbol="A", trading=True):
+    return Quote(
+        symbol=symbol, price=price, previous_close=99, at=DAY + timedelta(minutes=minutes), trading=trading
+    )
+
+
+async def test_live_prices_build_the_graph_of_today(pool):
+    for q in (
+        live(100),
+        live(104, 1),
+        live(98, 2),
+        live(101, 4),
+        live(5, 5, trading=False),
+        live(9, symbol="UNKNOWN"),
+    ):
+        await charts.add_live(pool, [q])
+    p = (await charts.chart(pool, "A", "1d"))["points"]
+    assert (p["t"], p["o"], p["h"], p["l"], p["c"]) == (
+        ["2026-12-24T11:00", "2026-12-24T11:05"],
+        [100, 101],
+        [104, 101],
+        [98, 101],
+        [98, 101],
+    )
+    assert p["v"] == [None, None]
+
+
+async def test_the_real_prices_replace_the_live_ones(pool):
+    await charts.add_live(pool, [live(100), live(500, 5)])
+    assert (await repo.sync_state(pool))[0]["last_minute"] is None  # live prices do not count as complete
+    rows = demo_candles(1, DAY.date(), 400)
+    await repo.ingest(pool, CandleBatch(symbol="A", mode="replace", candles=rows))
+    bars = demo_minutes(rows)
+    batch = MinuteBatch(symbol="A", first=rows[-5][0], last=rows[-1][0], bars=bars)
+    assert await charts.put_minutes(pool, batch) == 375
+    await charts.add_live(pool, [live(9999)])  # a late live price changes nothing any more
+    v = await charts.chart(pool, "A", "1d")
+    assert len(v["points"]["t"]) == 76 and max(v["points"]["h"]) < 9999 and v["price"] == rows[-1][4]
+    assert (await repo.sync_state(pool))[0]["last_minute"].astimezone(charts.IST).date() == DAY.date()
+    assert await charts.chart(pool, "UNKNOWN", "1d") is None
+
+
+async def test_old_minutes_are_removed(pool):
+    old = DAY - timedelta(days=30)
+    for day in (old, DAY):
+        bar = (day, 1, 1, 1, 1, 1)
+        await charts.put_minutes(pool, MinuteBatch(symbol="A", first=day.date(), last=day.date(), bars=[bar]))
+    async with pool.connection() as c:
+        assert (await (await c.execute("select count(*) as n from minutes")).fetchone())["n"] == 1
 ```
 
 

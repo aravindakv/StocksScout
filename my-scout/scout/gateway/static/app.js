@@ -148,7 +148,7 @@ function table(result, asked) {
   const rows = result.rows.map((r) => {
     const box = el("input", { type: "checkbox", ariaLabel: `Choose ${r.symbol}` });
     boxes.push([box, r]);
-    return el("tr", {}, tick ? el("td", {}, box) : null, el("td", { textContent: r.rank }), el("td", { textContent: r.symbol, title: r.name }), liveCell(r.symbol),
+    return el("tr", {}, tick ? el("td", {}, box) : null, el("td", { textContent: r.rank }), el("td", {}, stock(r.symbol, r.name)), liveCell(r.symbol),
       several ? el("td", { className: "left", textContent: r.matched_by.map((id) => names[id]).join(", ") }) : null,
       ...columns.map((c) => el("td", { textContent: number(r.metrics[c]) })));
   });
@@ -205,7 +205,7 @@ function stockTestView(t) {
       t.horizons.map((h) => [months(h.months), h.matches, h.separate, signed(h.average_pct), signed(h.usual_pct), signed(h.market_pct), h.gained_pct == null ? null : `${h.gained_pct}%`, h.luck_pct == null ? null : `${number(h.luck_pct)}%`])),
     el("h3", { textContent: "In the stock only while it matched, or all the time" }),
     grid(["Stock", "Months invested", "Return by the rule", "Return if held", "Worst fall by the rule", "Worst fall if held", `Matches`, `${months(t.main_months)} after a match`, `Usual ${months(t.main_months)}`],
-      t.stocks.map((s) => [s.symbol, `${s.months_invested} of ${s.months_tested}`, signed(s.rule_total_pct), signed(s.hold_total_pct), signed(s.rule_worst_fall_pct), signed(s.hold_worst_fall_pct), s.matches, signed(s.average_pct), signed(s.usual_pct)])),
+      t.stocks.map((s) => [stock(s.symbol, s.name), `${s.months_invested} of ${s.months_tested}`, signed(s.rule_total_pct), signed(s.hold_total_pct), signed(s.rule_worst_fall_pct), signed(s.hold_worst_fall_pct), s.matches, signed(s.average_pct), signed(s.usual_pct)])),
     el("p", { className: "note", textContent: `Decided once a month, from ${t.first} to ${t.last}. Costs of ${number(t.cost_pct)}% for buying and selling are taken off. Money that is not in the stock earns nothing here.` }),
     t.occasions.length ? el("details", {}, el("summary", { textContent: `All ${t.occasions.length} matches` }),
       grid(["Date", "Stock", "Price", "1 month later", "3 months later", "6 months later"], t.occasions.map((o) => [o.date, o.symbol, `₹${number(o.price)}`, ...["1", "3", "6"].map((h) => signed(o.after[h]))]))) : null,
@@ -215,26 +215,26 @@ function stockTestView(t) {
 
 /** The price at each month end, with a dot where the strategy matched. */
 function priceChart(t) {
-  const W = 860, H = 260, left = 64, right = 12, top = 14, bottom = 30, p = t.prices;
+  const p = t.prices, marks = p.flatMap((d, i) => (d.matched ? [i] : []));
   if (p.length < 2) return null;
-  const svg = (tag, attributes, ...children) => {
-    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
-    node.append(...children);
-    return node;
-  };
-  const values = p.map((d) => d.close), low = Math.min(...values), high = Math.max(...values), span = high - low || 1;
-  const x = (i) => left + (i / (p.length - 1)) * (W - left - right), y = (v) => top + (1 - (v - low) / span) * (H - top - bottom);
-  const label = (v, at, anchor, height) => svg("text", { x: at, y: height, "text-anchor": anchor }, v);
-  const lines = [low, (low + high) / 2, high].flatMap((v) => [svg("line", { class: "grid", x1: left, x2: W - right, y1: y(v), y2: y(v) }), label(`₹${Math.round(v).toLocaleString("en-IN")}`, left - 8, "end", y(v) + 4)]);
-  const dots = p.flatMap((d, i) => (d.matched ? [svg("circle", { class: "match", cx: x(i), cy: y(d.close), r: 5.5 }, svg("title", {}, `${d.date}: ₹${number(d.close)}, matched`))] : []));
-  const middle = Math.floor((p.length - 1) / 2);
-  return el("figure", { className: "chart" }, el("div", { className: "scroll" },
-    svg("svg", { class: "price-chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Price of ${t.stocks[0].symbol} at ${p.length} month ends, with ${dots.length} matches marked` },
-      ...lines, svg("polyline", { class: "price", points: p.map((d, i) => `${x(i).toFixed(1)},${y(d.close).toFixed(1)}`).join(" ") }), ...dots,
-      label(p[0].date, x(0), "start", H - 8), label(p[middle].date, x(middle), "middle", H - 8), label(p.at(-1).date, x(p.length - 1), "end", H - 8))),
-    el("figcaption", { className: "note", textContent: "Price at each month end. A dot marks a month end on which the strategy matched." }));
+  return el("div", {}, graph({ data: { t: p.map((d) => d.date), c: p.map((d) => d.close) }, marks, label: t.stocks[0].symbol }),
+    el("p", { className: "note", textContent: "Price at each month end. A dot marks a month end on which the strategy matched." }));
 }
+
+// ---------- graphs ----------
+function openGraph(symbol) {
+  const load = async (range) => {
+    const d = await api("GET", `/chart/${encodeURIComponent(symbol)}?range=${range}`);
+    $("#graph-title").textContent = d.name && d.name !== symbol ? `${symbol}, ${d.name}` : symbol;
+    return d;
+  };
+  $("#graph-title").textContent = symbol;
+  if (!$("#graph-box").open) $("#graph-box").showModal(); // first, because a hidden graph has no width
+  $("#graph-place").replaceChildren(graph({ load, range: "1y", label: `Price of ${symbol}` }));
+}
+
+/** The name of a stock, as a button that opens its graph. */
+const stock = (symbol, name = "") => el("button", { type: "button", className: "stock-name", textContent: symbol, title: name ? `${name}: show the graph` : "Show the graph", onclick: () => openGraph(symbol) });
 
 // ---------- live prices ----------
 const liveCell = (symbol) => { const c = el("td", { className: "live", hidden: true }); c.dataset.symbol = symbol; return c; };
@@ -312,7 +312,7 @@ function adviceView(a, title) {
     const box = el("input", { type: "checkbox", ariaLabel: `Choose ${r.symbol}` });
     boxes.push([box, r]);
     return el("article", { className: "stock" },
-      el("h3", {}, el("label", { className: "pickone" }, r.held ? null : box, `${r.symbol}: ${r.suggestion}`)),
+      el("h3", {}, r.held ? null : box, stock(r.symbol, r.name), `: ${r.suggestion}`),
       el("p", { className: "note", textContent: `${r.name}, ₹${number(r.price)}${r.live ? " now" : ` on ${a.as_of}`}. Balance of the rules: ${r.score} on a scale from −100 to 100.` }), reasons(r));
   });
   const test = el("button", { type: "button", className: "quiet", textContent: "Check these rules on the past" });
@@ -348,7 +348,7 @@ function holdingsView(a) {
   return [el("h2", { textContent: "Holdings" }), ...a.notes.map((n) => el("p", { className: "warn", textContent: n })),
     el("div", { className: "scroll" }, el("table", { className: "text holdings" },
       el("thead", {}, el("tr", {}, ...["Stock", "Shares", "Paid", "Price", "Gain", "Of all", "Suggestion", "Sell shares", "Stop-loss, % below"].map((t) => el("th", { textContent: t })))),
-      el("tbody", {}, ...lines.map(({ r, sell, stop, distance }) => el("tr", {}, el("td", { textContent: r.symbol, title: r.name }), el("td", { textContent: number(r.held.quantity) }),
+      el("tbody", {}, ...lines.map(({ r, sell, stop, distance }) => el("tr", {}, el("td", {}, stock(r.symbol, r.name)), el("td", { textContent: number(r.held.quantity) }),
         el("td", { textContent: `₹${number(r.held.average_price)}` }), el("td", { textContent: `₹${number(r.price)}` }), el("td", { textContent: signed(r.held.gain_pct) }),
         el("td", { textContent: `${number(r.held.share_pct)}%` }), el("td", { textContent: r.suggestion }), el("td", {}, sell), el("td", {}, el("span", { className: "stop" }, stop, distance))))))),
     el("div", { className: "actions" },
@@ -357,7 +357,7 @@ function holdingsView(a) {
     error,
     testTicked(() => a.rows.slice(0, 20), testRules, a.rows.length > 20 ? "Tests the price rules on the first 20 of your holdings." : "Tests the price rules behind these suggestions on all your holdings.", "Test my holdings on the past"),
     el("p", { className: "note", textContent: "Nothing is sold yet. The order desk on your computer shows the plan again and asks you to confirm. The proposed stop-loss distance is three average daily ranges, between 5% and 20%." }),
-    el("h2", { textContent: "Why" }), ...a.rows.map((r) => el("article", { className: "stock" }, el("h3", { textContent: `${r.symbol}: ${r.suggestion}` }), reasons(r)))];
+    el("h2", { textContent: "Why" }), ...a.rows.map((r) => el("article", { className: "stock" }, el("h3", {}, stock(r.symbol, r.name), `: ${r.suggestion}`), reasons(r)))];
 }
 
 // ---------- allocation and order plans ----------
@@ -409,7 +409,7 @@ function allocationView(a, buffer) {
   update();
   return el("div", {},
     el("div", { className: "scroll" }, el("table", { className: "text" }, el("thead", {}, el("tr", {}, ...["Stock", "Price", "Limit price", "Shares", "At most", "Note"].map((t) => el("th", { textContent: t })))),
-      el("tbody", {}, ...inputs.map(([i, l], n) => el("tr", {}, el("td", { textContent: l.symbol, title: l.name }), el("td", { textContent: `₹${number(l.last_close)}` }),
+      el("tbody", {}, ...inputs.map(([i, l], n) => el("tr", {}, el("td", {}, stock(l.symbol, l.name)), el("td", { textContent: `₹${number(l.last_close)}` }),
         el("td", { textContent: `₹${number(l.limit_price)}` }), el("td", {}, i), values[n], el("td", { className: "note", textContent: l.note })))))),
     total, ...a.notes.map((n) => el("p", { className: "warn", textContent: n })), send,
     el("p", { className: "note", textContent: "Nothing is ordered yet. The order desk on your computer shows the plan again and asks you to confirm." }), error);
@@ -456,7 +456,7 @@ function answerView(job) {
     el("p", { className: "note", textContent: a.why_this_strategy }),
     a.extra_conditions.length ? el("p", { className: "note", textContent: "Extra criteria: " + a.extra_conditions.map((c) => `${c.field} ${c.op} ${c.other ?? c.value ?? `${c.low} and ${c.high}`}`).join(", ") }) : null,
     ...a.stocks.map((s) => el("article", { className: "stock" },
-      el("h3", { textContent: `${s.rank}. ${s.symbol} ` }, s.already_held ? el("span", { className: "held", textContent: "already in your holdings" }) : null),
+      el("h3", {}, `${s.rank}. `, stock(s.symbol), " ", s.already_held ? el("span", { className: "held", textContent: "already in your holdings" }) : null),
       s.suggestion ? el("p", {}, el("strong", { textContent: s.suggestion.suggestion }), ` (${s.suggestion.score} on a scale from −100 to 100)`) : null,
       el("p", { textContent: s.why_listed }),
       el("p", { className: "risk", textContent: s.watch_out }))),
@@ -483,7 +483,7 @@ async function sendQuestion(question) {
 function grid(columns, rows) {
   return el("div", { className: "scroll" }, el("table", { className: "text" },
     el("thead", {}, el("tr", {}, ...columns.map((c) => el("th", { textContent: c })))),
-    el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", { textContent: c ?? "–" })))))));
+    el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", {}, c ?? "–")))))));
 }
 
 function systemView({ plugins, llm }) {
@@ -539,14 +539,22 @@ $("#backtest").onclick = (e) => busy(e.target, async () => {
   output(el("p", { className: "empty", textContent: "Testing the screen on every past month…" }));
   output(...backtestView(await api("POST", "/backtests", readForm())));
 });
-$("#test-one").onclick = (e) => busy(e.target, async () => {
+const oneStock = () => {
   const symbol = $("#one-stock").value.trim().toUpperCase();
   if (!symbol) throw new Error("Enter the symbol of a stock, for example INFY.");
+  return symbol;
+};
+$("#graph-one").onclick = (e) => busy(e.target, async () => openGraph(oneStock()));
+$("#graph-close").onclick = () => $("#graph-box").close();
+$("#graph-box").onclick = (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); }; // a click beside it
+$("#graph-box").onclose = () => $("#graph-place").replaceChildren();
+$("#test-one").onclick = (e) => busy(e.target, async () => {
+  const symbol = oneStock();
   if (!$("#screen").reportValidity()) return;
   output(el("p", { className: "empty", textContent: `Testing these settings on every past month of ${symbol}…` }));
   output(...stockTestView(await testStocks(readForm(), [symbol])));
 });
-$("#one-stock").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#test-one").click(); } };
+$("#one-stock").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#graph-one").click(); } };
 $("#save").onclick = (e) => busy(e.target, async () => {
   if (!$("#screen").reportValidity()) return;
   const form = readForm(), strategyParts = [{ strategy_id: form.strategy_id, params: form.params, weight: form.weight }, ...form.more];

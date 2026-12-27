@@ -25,13 +25,14 @@ import structlog
 from scout.collector.kite_cli import Candle, KiteCli, KiteError, LoginRequired
 from scout.common.resilience import CircuitOpenError
 from scout.common.service import configure_logging
-from scout_sdk.sample import demo_holdings, demo_universe
+from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
 
 log = structlog.get_logger()
 IST = ZoneInfo("Asia/Kolkata")
 WINDOW = timedelta(days=1999)  # Kite's limit for daily candles is 2,000 days per request
 OLDEST = date(1990, 1, 1)
 OVERLAP = timedelta(days=10)
+FIVE_SESSIONS = timedelta(days=10)  # five trading days, also with a long weekend in between
 
 
 def last_complete_day(now: datetime) -> date:
@@ -65,6 +66,12 @@ class Scout:
 
     def put_candles(self, symbol: str, mode: str, candles: list[Candle]) -> str:
         return self.call("PUT", "/candles", {"symbol": symbol, "mode": mode, "candles": candles})["status"]
+
+    def put_minutes(
+        self, symbol: str, first: date, last: date, bars: list[Candle], *, complete: bool
+    ) -> None:
+        body = {"symbol": symbol, "first": f"{first}", "last": f"{last}", "complete": complete, "bars": bars}
+        self.call("PUT", "/minutes", body)
 
 
 def from_environment() -> Scout:
@@ -104,6 +111,31 @@ def sync_symbol(kite: KiteCli, scout: Scout, state: dict[str, Any], end: date) -
     return "loaded in full"
 
 
+def last_minute_day(state: dict[str, Any]) -> date | None:
+    """The last day for which the final five-minute prices are stored."""
+    at = state.get("last_minute")
+    return datetime.fromisoformat(at).astimezone(IST).date() if at else None
+
+
+def sync_minutes(kite: KiteCli, scout: Scout, states: list[dict[str, Any]], end: date) -> int:
+    """The five-minute prices for the graphs of one day and five days. One request for each stock."""
+    behind = [s for s in states if (last_minute_day(s) or date.min) < end]
+    failed = 0
+    for n, s in enumerate(behind, 1):
+        first = end - FIVE_SESSIONS
+        try:
+            if bars := kite.minute_candles(s["instrument_token"], first, end):
+                scout.put_minutes(s["symbol"], first, end, bars, complete=True)
+        except (LoginRequired, CircuitOpenError):
+            raise
+        except (KiteError, httpx.HTTPError) as exc:
+            log.error("minutes_failed", symbol=s["symbol"], error=str(exc))
+            failed += 1
+        if n % 25 == 0 or n == len(behind):
+            log.info("progress_minutes", done=n, of=len(behind), failed=failed)
+    return failed
+
+
 def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
     kite.check_session()
     wanted, listed = read_universe(universe), kite.nse_equities()
@@ -137,7 +169,9 @@ def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
             log.info(
                 "progress", done=n, of=len(states), **{k.replace(" ", "_"): v for k, v in outcomes.items()}
             )
-    return 1 if outcomes.get("failed", 0) > len(states) * 0.05 else 0
+    # Last, because screens and suggestions do not need it.
+    failed = sync_minutes(kite, scout, states, end)
+    return 1 if max(outcomes.get("failed", 0), failed) > len(states) * 0.05 else 0
 
 
 def load_demo(scout: Scout) -> int:
@@ -147,6 +181,14 @@ def load_demo(scout: Scout) -> int:
     )
     for symbol, _, _, candles in universe:
         scout.put_candles(symbol, "replace", candles)
+        bars = demo_minutes(candles)
+        scout.put_minutes(
+            symbol,
+            date.fromisoformat(candles[-5][0]),
+            date.fromisoformat(candles[-1][0]),
+            bars,
+            complete=True,
+        )
     scout.call("PUT", "/holdings", demo_holdings(universe))
     log.info("demo_loaded", stocks=len(universe))
     return 0

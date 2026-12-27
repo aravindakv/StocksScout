@@ -1,8 +1,6 @@
-# Python
-__pycache__/
-*.py[cod]
+.env
 .venv/
-venv/
+__pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
@@ -10,12 +8,5 @@ venv/
 .coverage
 build/
 *.egg-info/
-
-# Secrets / local config
-.env
-.env.*
-!.env.example
-
-# Local artifacts
 backups/
-*.zip
+old-files/

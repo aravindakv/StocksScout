@@ -101,6 +101,7 @@ __pycache__/
 build/
 *.egg-info/
 backups/
+old-files/
 ```
 
 
@@ -129,11 +130,11 @@ kite --version
 
 ## If it fails
 
-| You see                         | Do this                                                                                                              |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `No module named 'scout'`       | You are not in the project folder, or `scout/__init__.py` is missing. Repeat the `touch` lines and the `pip install` |
-| `permission denied` from Docker | Sign out and in again after `usermod`                                                                                |
-| `python3.13: command not found` | Section 2 of guide 02                                                                                                |
+| You see | Do this |
+|---|---|
+| `No module named 'scout'` | You are not in the project folder, or `scout/__init__.py` is missing. Repeat the `touch` lines and the `pip install` |
+| `permission denied` from Docker | Sign out and in again after `usermod` |
+| `python3.13: command not found` | Section 2 of guide 02 |
 
 ## Done
 

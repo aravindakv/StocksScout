@@ -1,4 +1,3 @@
-
 """Everything a plug-in needs, and all that it may import from this project.
 
 The kit knows nothing about the services, and plug-ins know nothing but the kit. Either side can
