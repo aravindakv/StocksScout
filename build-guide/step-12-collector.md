@@ -1795,11 +1795,11 @@ It ends with `PermissionError: command not allowed: orders place`.
 Read a file from Screener.in without storing anything, if you have one:
 
 ```bash
-.venv/bin/python -c "
-import pathlib, sys
-from scout.collector.accounts import from_screen
-items, skipped = from_screen(pathlib.Path(sys.argv[1]))
-print(len(items), 'companies; first:', items[0]); print('skipped columns:', skipped)" ~/Downloads/my-screen.csv
+	.venv/bin/python -c "
+	import pathlib, sys
+	from scout.collector.accounts import from_screen
+	items, skipped = from_screen(pathlib.Path(sys.argv[1]))
+	print(len(items), 'companies; first:', items[0]); print('skipped columns:', skipped)" ~/Downloads/my-screen.csv
 ```
 
 The sync itself needs the running system. You use it in steps 14 and 16.

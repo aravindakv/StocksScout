@@ -711,6 +711,7 @@ Then a plan for a stop-loss 10% below the price, and one that must fail, because
 
 | You see | Do this |
 |---|---|
+| HTTP 409, `no market data yet` | The database has no prices: it was created again or stopped. With market data running, run `scripts/alone.py load` |
 | HTTP 409, `the prices are from …` | The prices are older than four days. Run `scripts/alone.py load` again |
 
 ## Done
