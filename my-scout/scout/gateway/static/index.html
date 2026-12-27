@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stock Scout</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Stock Scout</h1>
+  <p id="as-of"></p>
+  <button id="advice" class="quiet" data-needs="advice:read" hidden>Suggestions</button>
+  <button id="holdings" class="quiet" data-needs="advice:read" hidden>Holdings</button>
+  <button id="orders" class="quiet" data-needs="orders:plan" hidden>Orders</button>
+  <button id="system" class="quiet" data-needs="system:read" hidden>System</button>
+  <button id="logout" class="quiet" hidden>Sign out</button>
+</header>
+
+<main id="login" hidden>
+  <form id="login-form" class="narrow">
+    <h2>Sign in</h2>
+    <label>Name <input name="username" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button>Sign in</button>
+    <p class="error" role="alert"></p>
+  </form>
+</main>
+
+<main id="app" hidden>
+  <section class="controls" aria-label="Screen settings">
+    <form id="ask" data-needs="research:ask">
+      <h2>Ask the agents</h2>
+      <label for="question">Describe the stocks you want to find</label>
+      <textarea id="question" name="question" rows="3" maxlength="600" required
+        placeholder="Stocks well below their all-time high that have stayed under the 200-day average"></textarea>
+      <button>Ask</button>
+    </form>
+
+    <form id="screen">
+      <h2>Run a screen yourself</h2>
+      <div id="parts"></div>
+      <button type="button" id="add-part" class="quiet">+ Add strategy</button>
+      <label id="need-row" hidden>A stock must match <select id="need"></select></label>
+      <label>Least traded value, ₹ crore a day <input id="turnover" type="number" min="0" step="any" value="5"></label>
+      <fieldset>
+        <legend>Extra criteria</legend>
+        <div id="rules"></div>
+        <button type="button" id="add-rule" class="quiet">Add a criterion</button>
+      </fieldset>
+      <div class="two">
+        <label>Sort by <select id="rank"></select></label>
+        <label>Show <input id="limit" type="number" min="1" max="200" value="20"></label>
+      </div>
+      <div class="actions">
+        <button>Run screen</button>
+        <button type="button" id="backtest" class="quiet" data-needs="backtests:run">Backtest</button>
+        <button type="button" id="save" class="quiet" data-needs="strategies:write">Save as strategy</button>
+        <button type="button" id="delete" class="quiet" hidden>Delete</button>
+      </div>
+      <div class="try-one" data-needs="backtests:run">
+        <label>Test these settings on one stock <input id="one-stock" maxlength="30" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="INFY"></label>
+        <button type="button" id="test-one" class="quiet">Test on the past</button>
+      </div>
+    </form>
+  </section>
+  <section id="output" aria-live="polite"><p class="empty">Ask a question or run a screen. Results appear here.</p></section>
+</main>
+</body>
+</html>

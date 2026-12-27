@@ -1662,9 +1662,9 @@ Open <http://127.0.0.1:8005> and sign in. If market data (with `load`) and the s
 
 ## If it fails
 
-| You see | Do this |
-|---|---|
-| The page is blank or has no style | A file in `static/` is missing or has another name |
+| You see                               | Do this                                                         |
+| ------------------------------------- | --------------------------------------------------------------- |
+| The page is blank or has no style     | A file in `static/` is missing or has another name              |
 | Sign-in says that it is not available | Redis is not running. Without it, sign-in is refused for safety |
 
 ## Done
