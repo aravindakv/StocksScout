@@ -1653,5 +1653,5 @@ The desk itself needs the running system. You use it in step 16.
 ## Done
 
 ```bash
-git add . && git commit -m "Step 13: order desk"
+	git add . && git commit -m "Step 13: order desk"
 ```
