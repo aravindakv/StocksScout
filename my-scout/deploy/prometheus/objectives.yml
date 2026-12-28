@@ -1,0 +1,49 @@
+# Service level objectives. Each one has an indicator (what is measured), recorded under a name of
+# its own, and an alert that fires when the objective is missed.
+groups:
+  - name: objectives
+    interval: 1m
+    rules:
+      # 1. Availability: 99.5% of requests succeed, measured over 30 days.
+      - record: slo:requests_good:ratio_30d
+        expr: >
+          1 - (sum(increase(http_requests_total{service="gateway",status=~"5.."}[30d])) or vector(0))
+          / sum(increase(http_requests_total{service="gateway"}[30d]))
+      - alert: AvailabilityObjectiveMissed
+        expr: slo:requests_good:ratio_30d < 0.995
+        for: 10m
+        annotations: { summary: "Fewer than 99.5% of requests succeeded over 30 days" }
+
+      # 2. Speed: 95% of screens finish within 0.5 seconds.
+      - record: slo:screens_fast:ratio_1d
+        expr: >
+          sum(rate(http_request_seconds_bucket{service="gateway",route="/api/screens",le="0.5"}[1d]))
+          / sum(rate(http_request_seconds_count{service="gateway",route="/api/screens"}[1d]))
+      - alert: ScreensTooSlow
+        expr: slo:screens_fast:ratio_1d < 0.95
+        for: 10m
+        annotations: { summary: "Fewer than 95% of screens finished within half a second" }
+
+      # 3. Agents: 95% of questions are answered within 60 seconds.
+      - record: slo:answers_fast:ratio_7d
+        expr: sum(rate(research_job_seconds_bucket{le="60.0"}[7d])) / sum(rate(research_job_seconds_count[7d]))
+      - alert: AnswersTooSlow
+        expr: slo:answers_fast:ratio_7d < 0.95
+        for: 10m
+        annotations: { summary: "Fewer than 95% of questions were answered within a minute" }
+
+      # 4. Freshness: prices are at most 4 days old, which allows for a long weekend.
+      - record: slo:price_age_days
+        expr: (time() - min(market_data_as_of_seconds > 0)) / 86400
+      - alert: PricesTooOld
+        expr: slo:price_age_days > 5 # the date counts from midnight, hence one day more
+        annotations: { summary: "The newest prices are more than 4 days old: sign in to Kite and sync" }
+
+      # 5. Honesty: at most 20% of the model's texts are rejected by the number check.
+      - record: slo:grounding_passed:ratio_7d
+        expr: >
+          sum(increase(grounding_checks_total{result="passed"}[7d])) / sum(increase(grounding_checks_total[7d]))
+      - alert: ModelInventsNumbers
+        expr: slo:grounding_passed:ratio_7d < 0.8
+        for: 10m
+        annotations: { summary: "The critic rejects more than 20% of the texts: check model and prompt" }
