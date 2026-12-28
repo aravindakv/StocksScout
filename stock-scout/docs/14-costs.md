@@ -18,7 +18,7 @@ Prices were checked on 24 December 2026, those for Claude on 26 December, at ₹
 | Kite CLI, historical prices included | ₹0 | Works with the normal Kite login |
 | Docker Engine on Linux | ₹0 | |
 | PostgreSQL, Redis, nginx, Prometheus, Python, LangGraph | ₹0 | |
-| Disk space | under 2 GB of data for 500 stocks | Estimated from a test with 86 stocks |
+| Disk space | about 3 GB of data for all companies on NSE | Estimated from a test with 2,400 stocks of six years each, which took 1.2 GB |
 
 ### Compared with Kite Connect
 

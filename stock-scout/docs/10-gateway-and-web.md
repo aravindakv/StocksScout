@@ -695,17 +695,17 @@ ingest = APIRouter(prefix="/api/ingest", dependencies=[Depends(collector)])
 
 
 @ingest.put("/instruments")
-async def put_instruments(items: Annotated[list[Instrument], Body(max_length=3000)]) -> Any:
+async def put_instruments(items: Annotated[list[Instrument], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/instruments", json=[i.model_dump() for i in items])
 
 
 @ingest.put("/classes")
-async def put_classes(items: Annotated[list[StockClass], Body(max_length=3000)]) -> Any:
+async def put_classes(items: Annotated[list[StockClass], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/classes", json=[i.model_dump() for i in items])
 
 
 @ingest.put("/trades")
-async def put_trades(items: Annotated[list[Trade], Body(max_length=3000)]) -> Any:
+async def put_trades(items: Annotated[list[Trade], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/trades", json=[i.model_dump(mode="json") for i in items])
 
 
@@ -730,17 +730,17 @@ async def put_holdings(items: Annotated[list[Holding], Body(max_length=2000)]) -
 
 
 @ingest.put("/quotes")
-async def put_quotes(items: Annotated[list[Quote], Body(max_length=3000)]) -> Any:
+async def put_quotes(items: Annotated[list[Quote], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/quotes", json=[i.model_dump(mode="json") for i in items])
 
 
 @ingest.put("/accounts")
-async def put_accounts(items: Annotated[list[Accounts], Body(max_length=3000)]) -> Any:
+async def put_accounts(items: Annotated[list[Accounts], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/accounts", json=[i.model_dump(mode="json") for i in items])
 
 
 @ingest.put("/news")
-async def put_news(items: Annotated[list[NewsItem], Body(max_length=3000)]) -> Any:
+async def put_news(items: Annotated[list[NewsItem], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/news", json=[i.model_dump(mode="json") for i in items])
 
 
@@ -1136,10 +1136,10 @@ async function loadClasses() {
   try { found = await api("GET", "/classes"); } catch { /* no prices yet */ }
   const ticks = (place, counts, order) => {
     const before = ticked(place);
-    $(place).replaceChildren(...order.map((name) => el("label", {}, el("input", { type: "checkbox", value: name, checked: before.includes(name) }), ` ${name} (${counts[name]})`)));
+    $(place).replaceChildren(...order.map((name) => el("label", {}, el("input", { type: "checkbox", value: name, checked: before.includes(name) }), ` ${name} (${number(counts[name])})`)));
   };
-  ticks("#sizes", found.size, ["Large", "Mid", "Small"].filter((s) => found.size[s]));
-  ticks("#sectors", found.sector, Object.keys(found.sector));
+  ticks("#sizes", found.size, ["Large", "Mid", "Small", "not known"].filter((s) => found.size[s]));
+  ticks("#sectors", found.sector, Object.keys(found.sector).sort((a, b) => (a === "not known") - (b === "not known")));
   if (!$("#sizes").children.length) $("#sizes").replaceChildren(el("p", { className: "note", textContent: "Large, mid or small is not known yet. Run scripts/download.sh sizes." }));
   if (!$("#sectors").children.length) $("#sectors").replaceChildren(el("p", { className: "note", textContent: "The sectors are not known yet. They come from the column Industry in data/universe.csv." }));
 }
@@ -1801,7 +1801,7 @@ Click the name of a stock anywhere on the page, or enter a symbol under **One st
 - NSE's closing price is an average of the last half hour. So the point at 15:30 can differ a little from the one before.
 - Dividends are not part of the change.
 - A stock younger than the period says so below the graph.
-- There are graphs for the stocks in your list only, not for indices such as NIFTY 50.
+- There are graphs for all loaded stocks, not for indices such as NIFTY 50.
 
 The points come from the market data service:
 

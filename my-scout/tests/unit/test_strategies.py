@@ -172,3 +172,11 @@ def test_a_choice_that_cannot_work_is_explained():
     f = classified().assign(sector="")
     with pytest.raises(RuleError, match=r"sector of your stocks is not known yet: run scripts/sync\.sh"):
         select(Recipe((Part(ALL["golden_cross"], {}),), sectors=("IT",)), f, min_turnover_cr=0)
+
+
+def test_stocks_without_a_known_sector_can_be_chosen_too():
+    f = classified()
+    f.loc[f.index[::3], "sector"] = ""
+    part = (Part(ALL["momentum_12_1"], {"top_percent": 50.0}),)
+    got = select(Recipe(part, sectors=("not known",)), f, min_turnover_cr=0).matched
+    assert len(got) and set(f.loc[got.index, "sector"]) == {""}

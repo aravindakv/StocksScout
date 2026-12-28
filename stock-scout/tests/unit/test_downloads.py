@@ -113,8 +113,8 @@ def test_writes_the_file_that_the_importer_reads(folder):
 
 def test_the_budget_of_the_month_holds_over_several_runs(folder):
     c, seen = client(lambda r: httpx.Response(200, json=answer(r.url.params["name"])))
-    accounts(Scout("AAA"), c, budget=2)
-    accounts(Scout("AAA"), c, budget=2)
+    accounts(Scout("AAA", "BBB", "CCC"), c, budget=2)
+    accounts(Scout("AAA", "BBB", "CCC"), c, budget=2)
     assert len(seen) == 2
 
 
@@ -136,7 +136,7 @@ def test_answers_in_another_form_do_not_eat_the_budget(folder):
         lambda r: httpx.Response(200, json={"companyProfile": {"exchangeCodeNse": r.url.params["name"]}})
     )
     (folder / "universe.csv").write_text("Symbol\n" + "\n".join(f"S{i}" for i in range(20)))
-    assert accounts(Scout("S1"), c) == 1 and len(seen) == 3
+    assert accounts(Scout(*[f"S{i}" for i in range(20)]), c) == 1 and len(seen) == 3
 
 
 FEED = b"""<?xml version="1.0"?><rss version="2.0"><channel><item><title>A</title>
@@ -189,3 +189,17 @@ def test_an_interrupted_file_is_not_left_behind(folder):
     assert json.loads((folder / "dl" / "accounts.json").read_text())["requests"] == {"2027-01": 1}
     (folder / "dl" / "accounts.json").write_text("{broken")
     assert fundamentals.Memory(folder / "dl" / "accounts.json").used(TODAY) == 0
+
+
+def test_with_more_stocks_than_requests_each_month_adds_new_ones(folder):
+    """Six stocks, two requests a month: the largest first, and nobody twice before all had their turn."""
+    downloads.classes.write_sizes({f"S{i}": "Large" for i in range(6)}, downloads.classes.SIZES)
+    (folder / "universe.csv").write_text("Symbol\nS5\n")
+    scout = Scout(*[f"S{i}" for i in range(6)])
+    c, seen = client(lambda r: httpx.Response(200, json=answer(r.url.params["name"])))
+    for month in (1, 2, 3):
+        downloads.accounts(
+            scout, c, "k", date(2027, month, 4), older_than=None, budget=2, sleep=lambda _: None
+        )
+    assert [r.url.params["name"] for r in seen] == ["S5", "S0", "S1", "S2", "S3", "S4"]
+    assert len(scout.sent["/accounts"]) == 6  # what was known before is still in the file

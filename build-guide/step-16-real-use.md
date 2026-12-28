@@ -16,7 +16,7 @@ Without the loader, `scripts/sync.sh` loads the prices once.
 
 **Check:** the page shows the date of the last trading day. Pick three stocks and compare close, 52-week high and 200-day average with a chart in Kite. They must agree closely.
 
-Then replace the 27 example stocks in `data/universe.csv` with your own list. The loader notices the change.
+All companies on NSE are loaded, the largest first. That takes one to two hours the first time. For the sectors of about 750 companies, save the NIFTY Total Market list as `data/universe.csv` (`docs/05-kite-account.md`, section 5). To load only the stocks of that file, set `STOCKS=list` in `.env`.
 
 ## Part B: Live prices, accounts, news, suggestions
 

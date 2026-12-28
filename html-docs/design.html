@@ -451,11 +451,15 @@ db/migrations/      numbered SQL files, applied once each</code></pre>
 <table class="stack"><thead><tr><th>Task</th><th>Measured</th></tr></thead><tbody>
 <tr><td>Strategy, criteria and sorting</td><td>About 2 ms, for 500 as well as 5,000 stocks</td></tr>
 <tr><td>Loading 500 stocks with 1,600 candles each</td><td>35 seconds, without the time Kite needs</td></tr>
+<tr><td>Loading 2,400 stocks with 1,600 candles each</td><td>2 minutes, without the time Kite needs</td></tr>
+<tr><td>A screen over 2,400 stocks</td><td>0.3 seconds, then 0.02 from memory</td></tr>
+<tr><td>The first backtest over 2,400 stocks and five years</td><td>8 to 12 seconds, then 0.3</td></tr>
+<tr><td>2,400 live prices, stored</td><td>0.1 seconds</td></tr>
 <tr><td>Recalculating all fields of 500 stocks</td><td>31 seconds</td></tr>
 </tbody></table>
 <h3>Where the limits are</h3>
 <table class="stack"><thead><tr><th>Limit</th><th>Value</th><th>Way out</th></tr></thead><tbody>
-<tr><td>Kite requests</td><td>3 a second, kept at 2.5, so about 3½ minutes a day for 500 stocks</td><td>None. More stocks take longer: 2,000 need about 13 minutes</td></tr>
+<tr><td>Kite requests</td><td>3 a second, kept at 2.5, so about half an hour a day for all 2,400 companies on NSE, five-minute prices included</td><td>None. The largest companies come first</td></tr>
 <tr><td>Database connections</td><td>72 of 97 usable, with all copies running</td><td>A connection pooler such as PgBouncer</td></tr>
 <tr><td>Waiting questions</td><td>100, then new ones are turned away politely</td><td>More workers</td></tr>
 <tr><td>Processor of one computer</td><td>Shared by all copies</td><td>A second computer, see below</td></tr>

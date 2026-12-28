@@ -196,7 +196,7 @@ services:
     depends_on: { migrate: { condition: service_completed_successfully } }
     deploy: { replicas: 2 }
     cpus: 1
-    mem_limit: 512m
+    mem_limit: 1g # five years of month ends for all stocks of NSE take about 450 MB
 
   agents:
     <<: *hardening
@@ -384,6 +384,9 @@ ANALYST_MODEL=
 DAILY_BUDGET_USD=0.50
 CLAUDE_CALLS_PER_DAY=150
 
+# Which stocks to load: all = every company on NSE; list = only those in data/universe.csv.
+STOCKS=all
+
 # Company accounts for scripts/download.sh, from the free plan of https://indianapi.in (guide 17).
 INDIANAPI_KEY=
 
@@ -481,7 +484,7 @@ scripts/loader.sh install
 | Large, mid, small caps; company accounts | Once a day; the sources themselves are asked less often (guide 17) |
 | Your tradebooks | A file in `data/trades/` is new or changed |
 
-- `--wait` waits for the containers, not for the data. With 27 stocks the data follows within about two minutes. A first load of 500 stocks takes about 25 minutes. The page says how far it is, and you can use what is there already.
+- `--wait` waits for the containers, not for the data. With 27 stocks the data follows within about two minutes. The first load of all 2,400 companies takes one to two hours, because Kite limits the speed. The largest come first, the page says how far it is, and you can use what is there already. With `STOCKS=list` in `.env`, only the stocks in `data/universe.csv` are loaded.
 - The data stays when you stop the containers. Only `docker compose down --volumes` deletes it, and then the loader fills the new database.
 - **Signing in to Kite stays with you, once a day.** Zerodha ends the session at about 06:00. The page tells you when it is needed, and the loader continues some seconds after `kite auth login`.
 - Why not in a container? The Kite session can place orders, so it stays outside Docker.
@@ -518,6 +521,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import structlog
 
+from scout.collector import classes
 from scout.collector.live import market_open
 from scout.collector.sync import Scout, last_complete_day, read_universe
 from scout.common.service import configure_logging
@@ -583,7 +587,10 @@ class Loader:
         """What should have been done by now, each with a mark that changes when it is due again."""
         now = self.now()
         files = tuple(sorted((p.name, p.stat().st_mtime) for p in TRADES.glob("*.csv")))
-        marks: dict[str, Hashable] = {"sync": (last_complete_day(now), UNIVERSE.read_bytes())}
+        companies = classes.SIZES.read_bytes() if classes.SIZES.exists() else b""
+        marks: dict[str, Hashable] = {
+            "sync": (last_complete_day(now), UNIVERSE.read_bytes(), companies, env.get("STOCKS"))
+        }
         if ready:  # the others belong to stocks, so the stocks must be there first
             marks["sizes"] = now.date()
             if files:
@@ -678,7 +685,7 @@ class Loader:
             text = "Kite wants you to sign in. Run this in a terminal: kite auth login"
         elif self.kite and self.kite.name == "sync":
             text = (
-                f"Loading prices: {filled} of {len(states)} stocks"
+                f"Loading prices: {filled:,} of {len(states):,} stocks, the largest companies first"
                 if filled < len(states)
                 else "Updating prices"
             )
@@ -696,7 +703,7 @@ class Loader:
 
 def start(name: str, env: dict[str, str]) -> Process:
     options = [str(p) for p in sorted(TRADES.glob("*.csv"))] if name == "trades" else []
-    settings = {k: env[k] for k in ("INGEST_KEY", "INDIANAPI_KEY") if k in env}
+    settings = {k: env[k] for k in ("INGEST_KEY", "INDIANAPI_KEY", "STOCKS") if k in env}
     module, *fixed = PROGRAMS[name]
     return subprocess.Popen(  # noqa: S603 - fixed programs of this project
         [sys.executable, "-m", f"scout.collector.{module}", *fixed, *options],
@@ -860,6 +867,7 @@ def folder(tmp_path, monkeypatch):
     (tmp_path / "trades").mkdir()
     monkeypatch.setattr(loader, "UNIVERSE", tmp_path / "universe.csv")
     monkeypatch.setattr(loader, "TRADES", tmp_path / "trades")
+    monkeypatch.setattr(loader.classes, "SIZES", tmp_path / "sizes.csv")
     return tmp_path
 
 
@@ -888,7 +896,10 @@ def test_other_downloads_do_not_wait_for_all_prices():
     w.tick()
     w.stocks = {"AAA": "2026-12-28", "BBB": None}  # the sync sends the list first, then the prices
     w.tick()
-    assert w.names() == ["sync", "sizes"] and w.reports[-1]["text"] == "Loading prices: 1 of 2 stocks"
+    assert (
+        w.names() == ["sync", "sizes"]
+        and w.reports[-1]["text"] == "Loading prices: 1 of 2 stocks, the largest companies first"
+    )
 
 
 def test_it_waits_for_the_containers_and_for_a_restart():
@@ -1000,6 +1011,20 @@ def test_only_the_date_of_kites_file_is_used(tmp_path, monkeypatch):
     f.write_text("secret")
     os.chmod(f, 0)
     assert loader.kite_changed() > 0
+
+
+def test_a_new_list_of_companies_or_another_choice_starts_a_sync(folder):
+    w = World()
+    fill(w)
+    w.started.clear()
+    loader.classes.write_sizes({"NEW": "Small"}, loader.classes.SIZES)
+    w.tick()
+    assert w.names() == ["sync"]
+    w.finish("sync")
+    w.tick(times=2)
+    w.env["STOCKS"] = "list"
+    w.tick(times=2)
+    assert w.names() == ["sync", "sync"]
 ```
 
 

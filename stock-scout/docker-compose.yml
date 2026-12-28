@@ -92,7 +92,7 @@ services:
     depends_on: { migrate: { condition: service_completed_successfully } }
     deploy: { replicas: 2 }
     cpus: 1
-    mem_limit: 512m
+    mem_limit: 1g # five years of month ends for all stocks of NSE take about 450 MB
 
   agents:
     <<: *hardening

@@ -3,6 +3,8 @@
   python -m scout.collector.sync                 daily sync (needs `kite auth login` first)
   python -m scout.collector.sync --demo          fills the system with invented stocks instead
   python -m scout.collector.sync --rebuild       recalculates the fields from the stored candles
+  python -m scout.collector.sync --stocks list   only the stocks in data/universe.csv; otherwise STOCKS
+                                                 in .env decides, and without it all companies on NSE
 
 It runs on the host, next to the Kite session, and pushes data into the containers.
 The session, which could place orders, therefore never enters a container.
@@ -96,6 +98,27 @@ def read_universe(path: pathlib.Path) -> list[str]:
     return sorted({s for s in symbols if s and not s.startswith("DUMMY")})
 
 
+def choose(universe: pathlib.Path, listed: dict[str, dict[str, Any]], stocks: str) -> list[str]:
+    """The stocks to load. "all" means every company that Kite and AMFI's list have in common, and your own
+    list. Kite alone names thousands of funds and bonds as well."""
+    mine = read_universe(universe)
+    if missing := [s for s in mine if s not in listed]:
+        log.warning("not_on_nse", symbols=missing)
+    wanted = set(mine)
+    if stocks == "all":
+        if not classes.SIZES.exists():
+            from scout.collector import downloads  # only here, because it needs this module itself
+
+            downloads.try_to_get_sizes()
+        companies = classes.sizes(classes.SIZES).keys()
+        if not companies:
+            log.warning(
+                "only_your_list", hint="AMFI's list of companies is missing: scripts/download.sh sizes"
+            )
+        wanted |= companies
+    return classes.in_order(wanted & listed.keys(), mine)
+
+
 def sync_symbol(kite: KiteCli, scout: Scout, state: dict[str, Any], end: date) -> str:
     symbol, token = state["symbol"], state["instrument_token"]
     if state["last_date"]:
@@ -137,11 +160,11 @@ def sync_minutes(kite: KiteCli, scout: Scout, states: list[dict[str, Any]], end:
     return failed
 
 
-def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
+def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date, stocks: str = "list") -> int:
     kite.check_session()
-    wanted, listed = read_universe(universe), kite.nse_equities()
-    if missing := [s for s in wanted if s not in listed]:
-        log.warning("not_on_nse", symbols=missing)
+    listed = kite.nse_equities()
+    wanted = choose(universe, listed, stocks)
+    log.info("stocks_chosen", stocks=len(wanted), choice=stocks)
     items = [
         {
             "symbol": s,
@@ -150,14 +173,14 @@ def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
             "tick_size": listed[s].get("tick_size") or 0.05,
         }
         for s in wanted
-        if s in listed
     ]
     scout.call("PUT", "/instruments", items)
     scout.call("PUT", "/classes", classes.known(universe, {str(i["symbol"]) for i in items}))
     scout.call("PUT", "/holdings", kite.holdings())
 
     outcomes: dict[str, int] = {}
-    states = scout.call("GET", "/sync-state")
+    place = {s: n for n, s in enumerate(wanted)}
+    states = sorted(scout.call("GET", "/sync-state"), key=lambda s: place.get(s["symbol"], len(place)))
     for n, state in enumerate(states, 1):
         try:
             outcome = sync_symbol(kite, scout, state, end)
@@ -213,6 +236,7 @@ def main() -> int:
     parser.add_argument("--demo", action="store_true", help="load invented stocks, no Kite needed")
     parser.add_argument("--rebuild", action="store_true", help="recalculate the fields of all stocks")
     parser.add_argument("--universe", type=pathlib.Path, default=pathlib.Path("data/universe.csv"))
+    parser.add_argument("--stocks", choices=["all", "list"], default=os.environ.get("STOCKS") or "all")
     args = parser.parse_args()
     configure_logging("collector")
     scout = from_environment()
@@ -222,7 +246,7 @@ def main() -> int:
         return rebuild(scout)
     try:
         kite = KiteCli(os.environ.get("KITE_BIN", "kite"))
-        return sync(kite, scout, args.universe, last_complete_day(datetime.now(IST)))
+        return sync(kite, scout, args.universe, last_complete_day(datetime.now(IST)), args.stocks)
     except (LoginRequired, CircuitOpenError) as exc:
         log.error("stopped", reason=str(exc))
         return 2

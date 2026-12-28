@@ -106,7 +106,8 @@ def half_years(today: date) -> Iterable[date]:
     return [e for e in ends if e < today][:2]
 
 
-def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
+def find_sizes(client: httpx.Client, today: date) -> pathlib.Path:
+    """The newest list: from the folder if it is there, otherwise from AMFI."""
     for end in half_years(today):
         path = FOLDER / f"AverageMarketCapitalization{end:%d%b%Y}.xlsx"
         asked = path.with_suffix(".not-yet")
@@ -121,11 +122,26 @@ def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
                 store(asked, b"")
                 log.info("not_published_yet", half_year_until=str(end))
                 continue
-        return use_sizes(scout, path)
+        return path
     raise DownloadProblem(
         "AMFI's list was not found. Download the Excel file from amfiindia.com, "
         "“Categorisation of Stocks”, and import it: scripts/import.sh sizes FILE.xlsx"
     )
+
+
+def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
+    return use_sizes(scout, find_sizes(client, today))
+
+
+def try_to_get_sizes() -> None:
+    """For the sync, which needs the list to know all companies. Without it, the sync goes on with yours."""
+    try:
+        with new_client() as client:
+            classes.write_sizes(
+                classes.read_amfi(find_sizes(client, datetime.now(IST).date())), classes.SIZES
+            )
+    except (DownloadProblem, classes.ListProblem, OSError) as exc:
+        log.warning("no_list_of_companies", reason=str(exc))
 
 
 def use_sizes(scout: Scout, path: pathlib.Path) -> int:
@@ -146,13 +162,18 @@ def use_sizes(scout: Scout, path: pathlib.Path) -> int:
 
 # ---------- accounts ----------
 def accounts(
-    scout: Scout, client: httpx.Client, key: str, today: date, *, older_than: int, budget: int,
+    scout: Scout, client: httpx.Client, key: str, today: date, *, older_than: int | None, budget: int,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:  # fmt: skip
-    wanted = read_universe(UNIVERSE)
+    wanted = classes.in_order(
+        {s["symbol"] for s in scout.call("GET", "/sync-state")}, read_universe(UNIVERSE)
+    )
+    if older_than is None:  # with more stocks than requests in a month, a quarter must be enough
+        older_than = 30 if len(wanted) <= budget else 90
     memory = fundamentals.Memory(FOLDER / "accounts.json")
     api = fundamentals.IndianApi(client, key, sleep=sleep)
     due = [s for s in wanted if memory.older_than(s, today, older_than)]
+    due.sort(key=memory.known)  # what was never asked comes first; otherwise the largest companies
     empty = stopped = 0
     for n, symbol in enumerate(due, 1):
         if memory.used(today) >= budget:
@@ -204,7 +225,7 @@ def main() -> int:
     )
     parser.add_argument("what", choices=["news", "accounts", "sizes", "all"])
     parser.add_argument("--show", metavar="SYMBOL", help="only show the accounts of one stock")
-    parser.add_argument("--older-than", type=int, default=30, metavar="DAYS", help="refresh accounts after")
+    parser.add_argument("--older-than", type=int, metavar="DAYS", help="refresh accounts after")
     parser.add_argument("--budget", type=int, default=450, help="most requests for accounts in a month")
     args = parser.parse_args()
     configure_logging("download")

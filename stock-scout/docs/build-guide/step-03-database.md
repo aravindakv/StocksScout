@@ -571,6 +571,7 @@ def main(args: list[str]) -> int:
             return call(service, method, path, *body)
         case [program, *options] if program in PROGRAMS:
             env = os.environ | {"SCOUT_URL": f"http://127.0.0.1:{PORTS['gateway']}", "INGEST_KEY": TOKEN}
+            env.setdefault("STOCKS", "list")  # the throwaway database lies in memory
             return run([f"scout.collector.{PROGRAMS[program]}", *options], env)
         case ["worker"]:
             return run(["scout.agents.worker"], environment("agents"))

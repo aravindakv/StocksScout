@@ -214,7 +214,9 @@ class Selectable(StrategyPart):
     extra_rules: list[Rule] = Field(default=[], max_length=20)
     min_turnover_cr: float = Field(default=5.0, ge=0, description="20-day average traded value, ₹ crore")
     sectors: list[Sector] = Field(default=[], max_length=60, description="only these; empty for all")
-    sizes: list[Size] = Field(default=[], max_length=3, description="only these; empty for all")
+    sizes: list[Size | Literal["not known"]] = Field(
+        default=[], max_length=4, description="only these; empty for all"
+    )
     per_sector: int | None = Field(default=None, ge=1, le=50, description="most stocks from one sector")
     limit: int = Field(default=20, ge=1, le=200)
 

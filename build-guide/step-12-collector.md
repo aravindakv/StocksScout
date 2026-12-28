@@ -200,6 +200,8 @@ def clean_candles(raw: list[list[Any]], stamp_of: Callable[[str], str] = lambda 
   python -m scout.collector.sync                 daily sync (needs `kite auth login` first)
   python -m scout.collector.sync --demo          fills the system with invented stocks instead
   python -m scout.collector.sync --rebuild       recalculates the fields from the stored candles
+  python -m scout.collector.sync --stocks list   only the stocks in data/universe.csv; otherwise STOCKS
+                                                 in .env decides, and without it all companies on NSE
 
 It runs on the host, next to the Kite session, and pushes data into the containers.
 The session, which could place orders, therefore never enters a container.
@@ -293,6 +295,27 @@ def read_universe(path: pathlib.Path) -> list[str]:
     return sorted({s for s in symbols if s and not s.startswith("DUMMY")})
 
 
+def choose(universe: pathlib.Path, listed: dict[str, dict[str, Any]], stocks: str) -> list[str]:
+    """The stocks to load. "all" means every company that Kite and AMFI's list have in common, and your own
+    list. Kite alone names thousands of funds and bonds as well."""
+    mine = read_universe(universe)
+    if missing := [s for s in mine if s not in listed]:
+        log.warning("not_on_nse", symbols=missing)
+    wanted = set(mine)
+    if stocks == "all":
+        if not classes.SIZES.exists():
+            from scout.collector import downloads  # only here, because it needs this module itself
+
+            downloads.try_to_get_sizes()
+        companies = classes.sizes(classes.SIZES).keys()
+        if not companies:
+            log.warning(
+                "only_your_list", hint="AMFI's list of companies is missing: scripts/download.sh sizes"
+            )
+        wanted |= companies
+    return classes.in_order(wanted & listed.keys(), mine)
+
+
 def sync_symbol(kite: KiteCli, scout: Scout, state: dict[str, Any], end: date) -> str:
     symbol, token = state["symbol"], state["instrument_token"]
     if state["last_date"]:
@@ -334,11 +357,11 @@ def sync_minutes(kite: KiteCli, scout: Scout, states: list[dict[str, Any]], end:
     return failed
 
 
-def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
+def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date, stocks: str = "list") -> int:
     kite.check_session()
-    wanted, listed = read_universe(universe), kite.nse_equities()
-    if missing := [s for s in wanted if s not in listed]:
-        log.warning("not_on_nse", symbols=missing)
+    listed = kite.nse_equities()
+    wanted = choose(universe, listed, stocks)
+    log.info("stocks_chosen", stocks=len(wanted), choice=stocks)
     items = [
         {
             "symbol": s,
@@ -347,14 +370,14 @@ def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
             "tick_size": listed[s].get("tick_size") or 0.05,
         }
         for s in wanted
-        if s in listed
     ]
     scout.call("PUT", "/instruments", items)
     scout.call("PUT", "/classes", classes.known(universe, {str(i["symbol"]) for i in items}))
     scout.call("PUT", "/holdings", kite.holdings())
 
     outcomes: dict[str, int] = {}
-    states = scout.call("GET", "/sync-state")
+    place = {s: n for n, s in enumerate(wanted)}
+    states = sorted(scout.call("GET", "/sync-state"), key=lambda s: place.get(s["symbol"], len(place)))
     for n, state in enumerate(states, 1):
         try:
             outcome = sync_symbol(kite, scout, state, end)
@@ -410,6 +433,7 @@ def main() -> int:
     parser.add_argument("--demo", action="store_true", help="load invented stocks, no Kite needed")
     parser.add_argument("--rebuild", action="store_true", help="recalculate the fields of all stocks")
     parser.add_argument("--universe", type=pathlib.Path, default=pathlib.Path("data/universe.csv"))
+    parser.add_argument("--stocks", choices=["all", "list"], default=os.environ.get("STOCKS") or "all")
     args = parser.parse_args()
     configure_logging("collector")
     scout = from_environment()
@@ -419,7 +443,7 @@ def main() -> int:
         return rebuild(scout)
     try:
         kite = KiteCli(os.environ.get("KITE_BIN", "kite"))
-        return sync(kite, scout, args.universe, last_complete_day(datetime.now(IST)))
+        return sync(kite, scout, args.universe, last_complete_day(datetime.now(IST)), args.stocks)
     except (LoginRequired, CircuitOpenError) as exc:
         log.error("stopped", reason=str(exc))
         return 2
@@ -440,7 +464,8 @@ cd "$(dirname "$0")/.."
 # Take the two values this script needs instead of loading every secret into the environment.
 INGEST_KEY="$(sed -n 's/^INGEST_KEY=//p' .env)"
 PORT="$(sed -n 's/^PORT=//p' .env)"
-export INGEST_KEY SCOUT_URL="http://localhost:${PORT:-8080}"
+STOCKS="$(sed -n 's/^STOCKS=//p' .env)"
+export INGEST_KEY STOCKS SCOUT_URL="http://localhost:${PORT:-8080}"
 exec .venv/bin/python -m scout.collector.sync "$@"
 ```
 
@@ -486,9 +511,10 @@ Wipro,Information Technology,WIPRO
 ```python
 """Sector and size of each stock, to spread the money.
 
-Sector: the column "Industry" of data/universe.csv. The NIFTY 500 list of NSE Indices has it already.
+Sector: the column "Industry" of data/universe.csv. The lists of NSE Indices have it already.
 Size: AMFI, the association of the Indian fund houses, ranks all listed companies twice a year. The
 first 100 are large caps, the next 150 mid caps, all others small caps. Funds must use this list.
+The same list says which of the many papers at NSE are companies, and which are funds or bonds.
 """
 
 import csv
@@ -560,7 +586,13 @@ def write_sizes(found: dict[str, str], path: pathlib.Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["Symbol", "Size"])
-        w.writerows(sorted(found.items()))
+        w.writerows(found.items())  # AMFI's order: the most valuable company first
+
+
+def in_order(symbols: set[str], mine: list[str], size_file: pathlib.Path | None = None) -> list[str]:
+    """Your own list first, then the largest companies, so that what matters most is there soonest."""
+    ranked = [*mine, *sizes(size_file or SIZES)]
+    return [s for s in dict.fromkeys(ranked) if s in symbols] + sorted(symbols - set(ranked))
 ```
 
 
@@ -1413,6 +1445,9 @@ class Memory:
         self.all["requests"][f"{today:%Y-%m}"] = self.used(today) + 1
         self.save()  # before the request, so that a crash cannot hide it
 
+    def known(self, symbol: str) -> bool:
+        return symbol in self.all["stocks"]
+
     def older_than(self, symbol: str, today: date, days: int) -> bool:
         s = self.all["stocks"].get(symbol)
         return s is None or (today - date.fromisoformat(s["day"])).days >= days
@@ -1550,7 +1585,8 @@ def half_years(today: date) -> Iterable[date]:
     return [e for e in ends if e < today][:2]
 
 
-def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
+def find_sizes(client: httpx.Client, today: date) -> pathlib.Path:
+    """The newest list: from the folder if it is there, otherwise from AMFI."""
     for end in half_years(today):
         path = FOLDER / f"AverageMarketCapitalization{end:%d%b%Y}.xlsx"
         asked = path.with_suffix(".not-yet")
@@ -1565,11 +1601,26 @@ def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
                 store(asked, b"")
                 log.info("not_published_yet", half_year_until=str(end))
                 continue
-        return use_sizes(scout, path)
+        return path
     raise DownloadProblem(
         "AMFI's list was not found. Download the Excel file from amfiindia.com, "
         "“Categorisation of Stocks”, and import it: scripts/import.sh sizes FILE.xlsx"
     )
+
+
+def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
+    return use_sizes(scout, find_sizes(client, today))
+
+
+def try_to_get_sizes() -> None:
+    """For the sync, which needs the list to know all companies. Without it, the sync goes on with yours."""
+    try:
+        with new_client() as client:
+            classes.write_sizes(
+                classes.read_amfi(find_sizes(client, datetime.now(IST).date())), classes.SIZES
+            )
+    except (DownloadProblem, classes.ListProblem, OSError) as exc:
+        log.warning("no_list_of_companies", reason=str(exc))
 
 
 def use_sizes(scout: Scout, path: pathlib.Path) -> int:
@@ -1590,13 +1641,18 @@ def use_sizes(scout: Scout, path: pathlib.Path) -> int:
 
 # ---------- accounts ----------
 def accounts(
-    scout: Scout, client: httpx.Client, key: str, today: date, *, older_than: int, budget: int,
+    scout: Scout, client: httpx.Client, key: str, today: date, *, older_than: int | None, budget: int,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:  # fmt: skip
-    wanted = read_universe(UNIVERSE)
+    wanted = classes.in_order(
+        {s["symbol"] for s in scout.call("GET", "/sync-state")}, read_universe(UNIVERSE)
+    )
+    if older_than is None:  # with more stocks than requests in a month, a quarter must be enough
+        older_than = 30 if len(wanted) <= budget else 90
     memory = fundamentals.Memory(FOLDER / "accounts.json")
     api = fundamentals.IndianApi(client, key, sleep=sleep)
     due = [s for s in wanted if memory.older_than(s, today, older_than)]
+    due.sort(key=memory.known)  # what was never asked comes first; otherwise the largest companies
     empty = stopped = 0
     for n, symbol in enumerate(due, 1):
         if memory.used(today) >= budget:
@@ -1648,7 +1704,7 @@ def main() -> int:
     )
     parser.add_argument("what", choices=["news", "accounts", "sizes", "all"])
     parser.add_argument("--show", metavar="SYMBOL", help="only show the accounts of one stock")
-    parser.add_argument("--older-than", type=int, default=30, metavar="DAYS", help="refresh accounts after")
+    parser.add_argument("--older-than", type=int, metavar="DAYS", help="refresh accounts after")
     parser.add_argument("--budget", type=int, default=450, help="most requests for accounts in a month")
     args = parser.parse_args()
     configure_logging("download")
@@ -1720,6 +1776,7 @@ import stat
 import sys
 from datetime import date, datetime
 
+import httpx
 import pytest
 
 from scout.collector import kite_cli, sync
@@ -1931,6 +1988,71 @@ def test_minutes_keep_their_time(kite):
     got = cli.minute_candles(1, date(2026, 12, 14), date(2026, 12, 24))
     assert [g[0] for g in got] == ["2026-12-24T09:15:00+05:30", "2026-12-24T09:20:00+05:30"]
     assert "5minute" in cli.calls()[0]
+
+
+LISTED = {
+    s: {"name": s, "instrument_token": i} for i, s in enumerate(["AAA", "BIG", "MID", "GOLDFUND", "BOND"])
+}
+
+
+@pytest.fixture
+def lists(tmp_path, monkeypatch):
+    (tmp_path / "u.csv").write_text("Symbol\nAAA\nGONE\n")
+    monkeypatch.setattr(sync.classes, "SIZES", tmp_path / "sizes.csv")
+    return tmp_path
+
+
+def test_all_companies_but_no_funds_and_bonds(lists):
+    sync.classes.write_sizes({"BIG": "Large", "MID": "Mid", "ONLYBSE": "Small"}, sync.classes.SIZES)
+    # The own list first, then by value. GONE and ONLYBSE are not traded at NSE.
+    assert sync.choose(lists / "u.csv", LISTED, "all") == ["AAA", "BIG", "MID"]
+    assert sync.choose(lists / "u.csv", LISTED, "list") == ["AAA"]
+
+
+def test_the_list_of_companies_is_fetched_once_and_its_absence_does_no_harm(lists, monkeypatch):
+    from scout.collector import downloads
+
+    asked = []
+
+    def client():
+        return httpx.Client(transport=httpx.MockTransport(lambda r: asked.append(r) or httpx.Response(403)))
+
+    monkeypatch.setattr(downloads, "new_client", client)
+    monkeypatch.setattr(downloads, "FOLDER", lists / "dl")
+    assert sync.choose(lists / "u.csv", LISTED, "all") == ["AAA"] and len(asked) == 1
+    assert sync.choose(lists / "u.csv", LISTED, "list") == ["AAA"] and len(asked) == 1
+
+
+def test_the_sync_begins_with_the_most_important(lists, monkeypatch):
+    sync.classes.write_sizes({"MID": "Large", "BIG": "Mid"}, sync.classes.SIZES)
+    order = []
+
+    class Kite(FakeKite):
+        def check_session(self): ...
+        def holdings(self):
+            return []
+
+        def nse_equities(self):
+            return LISTED
+
+        def minute_candles(self, *_):
+            return []
+
+    class Both(FakeScout):
+        def call(self, method, path, body=None):
+            if path == "/instruments":
+                self.stocks = [
+                    {"symbol": i["symbol"], "instrument_token": i["instrument_token"], "last_date": None}
+                    for i in body
+                ]
+            return sorted(self.stocks, key=lambda s: s["symbol"]) if method == "GET" else None
+
+        def put_candles(self, symbol, mode, rows):
+            order.append(symbol)
+            return "ok"
+
+    assert sync.sync(Kite(), Both(), lists / "u.csv", date(2026, 12, 24), "all") == 0
+    assert order == ["AAA", "MID", "BIG"]
 ```
 
 
@@ -2400,8 +2522,8 @@ def test_writes_the_file_that_the_importer_reads(folder):
 
 def test_the_budget_of_the_month_holds_over_several_runs(folder):
     c, seen = client(lambda r: httpx.Response(200, json=answer(r.url.params["name"])))
-    accounts(Scout("AAA"), c, budget=2)
-    accounts(Scout("AAA"), c, budget=2)
+    accounts(Scout("AAA", "BBB", "CCC"), c, budget=2)
+    accounts(Scout("AAA", "BBB", "CCC"), c, budget=2)
     assert len(seen) == 2
 
 
@@ -2423,7 +2545,7 @@ def test_answers_in_another_form_do_not_eat_the_budget(folder):
         lambda r: httpx.Response(200, json={"companyProfile": {"exchangeCodeNse": r.url.params["name"]}})
     )
     (folder / "universe.csv").write_text("Symbol\n" + "\n".join(f"S{i}" for i in range(20)))
-    assert accounts(Scout("S1"), c) == 1 and len(seen) == 3
+    assert accounts(Scout(*[f"S{i}" for i in range(20)]), c) == 1 and len(seen) == 3
 
 
 FEED = b"""<?xml version="1.0"?><rss version="2.0"><channel><item><title>A</title>
@@ -2476,6 +2598,20 @@ def test_an_interrupted_file_is_not_left_behind(folder):
     assert json.loads((folder / "dl" / "accounts.json").read_text())["requests"] == {"2027-01": 1}
     (folder / "dl" / "accounts.json").write_text("{broken")
     assert fundamentals.Memory(folder / "dl" / "accounts.json").used(TODAY) == 0
+
+
+def test_with_more_stocks_than_requests_each_month_adds_new_ones(folder):
+    """Six stocks, two requests a month: the largest first, and nobody twice before all had their turn."""
+    downloads.classes.write_sizes({f"S{i}": "Large" for i in range(6)}, downloads.classes.SIZES)
+    (folder / "universe.csv").write_text("Symbol\nS5\n")
+    scout = Scout(*[f"S{i}" for i in range(6)])
+    c, seen = client(lambda r: httpx.Response(200, json=answer(r.url.params["name"])))
+    for month in (1, 2, 3):
+        downloads.accounts(
+            scout, c, "k", date(2027, month, 4), older_than=None, budget=2, sleep=lambda _: None
+        )
+    assert [r.url.params["name"] for r in seen] == ["S5", "S0", "S1", "S2", "S3", "S4"]
+    assert len(scout.sent["/accounts"]) == 6  # what was known before is still in the file
 ```
 
 
@@ -2712,7 +2848,7 @@ def test_live_prices(kite):
 .venv/bin/python -m pytest -q tests/unit/test_collector.py tests/unit/test_live.py tests/unit/test_accounts.py tests/unit/test_news.py tests/unit/test_classes.py tests/unit/test_downloads.py tests/contract/test_kite_cli.py
 ```
 
-Expected: `74 passed`. No login is needed. If some are `skipped`, `kite` is not installed or not found.
+Expected: `78 passed`. No login is needed. If some are `skipped`, `kite` is not installed or not found.
 
 A stock that was synced has five-minute prices for the graphs of one day and five days, too. `live.sh` keeps today's graph moving, and asks first for the hours that it missed.
 
@@ -2761,7 +2897,7 @@ The scripts in `scripts/*.sh` need the system of step 14. Until then, `scripts/a
 
 ```bash
 kite auth login
-.venv/bin/python scripts/alone.py sync                      # real prices, holdings and sectors
+.venv/bin/python scripts/alone.py sync                      # real prices, holdings and sectors of the example list
 .venv/bin/python scripts/alone.py download sizes            # large, mid, small caps
 .venv/bin/python scripts/alone.py download news             # NSE's announcements
 export INDIANAPI_KEY=…                                      # your free key from https://indianapi.in

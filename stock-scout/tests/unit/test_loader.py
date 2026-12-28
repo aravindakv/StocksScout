@@ -68,6 +68,7 @@ def folder(tmp_path, monkeypatch):
     (tmp_path / "trades").mkdir()
     monkeypatch.setattr(loader, "UNIVERSE", tmp_path / "universe.csv")
     monkeypatch.setattr(loader, "TRADES", tmp_path / "trades")
+    monkeypatch.setattr(loader.classes, "SIZES", tmp_path / "sizes.csv")
     return tmp_path
 
 
@@ -96,7 +97,10 @@ def test_other_downloads_do_not_wait_for_all_prices():
     w.tick()
     w.stocks = {"AAA": "2026-12-28", "BBB": None}  # the sync sends the list first, then the prices
     w.tick()
-    assert w.names() == ["sync", "sizes"] and w.reports[-1]["text"] == "Loading prices: 1 of 2 stocks"
+    assert (
+        w.names() == ["sync", "sizes"]
+        and w.reports[-1]["text"] == "Loading prices: 1 of 2 stocks, the largest companies first"
+    )
 
 
 def test_it_waits_for_the_containers_and_for_a_restart():
@@ -208,3 +212,17 @@ def test_only_the_date_of_kites_file_is_used(tmp_path, monkeypatch):
     f.write_text("secret")
     os.chmod(f, 0)
     assert loader.kite_changed() > 0
+
+
+def test_a_new_list_of_companies_or_another_choice_starts_a_sync(folder):
+    w = World()
+    fill(w)
+    w.started.clear()
+    loader.classes.write_sizes({"NEW": "Small"}, loader.classes.SIZES)
+    w.tick()
+    assert w.names() == ["sync"]
+    w.finish("sync")
+    w.tick(times=2)
+    w.env["STOCKS"] = "list"
+    w.tick(times=2)
+    assert w.names() == ["sync", "sync"]

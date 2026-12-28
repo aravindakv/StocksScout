@@ -436,17 +436,17 @@ ingest = APIRouter(prefix="/api/ingest", dependencies=[Depends(collector)])
 
 
 @ingest.put("/instruments")
-async def put_instruments(items: Annotated[list[Instrument], Body(max_length=3000)]) -> Any:
+async def put_instruments(items: Annotated[list[Instrument], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/instruments", json=[i.model_dump() for i in items])
 
 
 @ingest.put("/classes")
-async def put_classes(items: Annotated[list[StockClass], Body(max_length=3000)]) -> Any:
+async def put_classes(items: Annotated[list[StockClass], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/classes", json=[i.model_dump() for i in items])
 
 
 @ingest.put("/trades")
-async def put_trades(items: Annotated[list[Trade], Body(max_length=3000)]) -> Any:
+async def put_trades(items: Annotated[list[Trade], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/trades", json=[i.model_dump(mode="json") for i in items])
 
 
@@ -471,17 +471,17 @@ async def put_holdings(items: Annotated[list[Holding], Body(max_length=2000)]) -
 
 
 @ingest.put("/quotes")
-async def put_quotes(items: Annotated[list[Quote], Body(max_length=3000)]) -> Any:
+async def put_quotes(items: Annotated[list[Quote], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/quotes", json=[i.model_dump(mode="json") for i in items])
 
 
 @ingest.put("/accounts")
-async def put_accounts(items: Annotated[list[Accounts], Body(max_length=3000)]) -> Any:
+async def put_accounts(items: Annotated[list[Accounts], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/accounts", json=[i.model_dump(mode="json") for i in items])
 
 
 @ingest.put("/news")
-async def put_news(items: Annotated[list[NewsItem], Body(max_length=3000)]) -> Any:
+async def put_news(items: Annotated[list[NewsItem], Body(max_length=10_000)]) -> Any:
     return await market.request("PUT", "/v1/news", json=[i.model_dump(mode="json") for i in items])
 
 

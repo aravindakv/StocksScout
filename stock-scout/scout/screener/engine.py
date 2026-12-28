@@ -21,6 +21,7 @@ from scout.common.contracts import PartResult, Rule, ScreenRequest, ScreenResult
 from scout.common.extra_fields import how_to_fill
 from scout_sdk import FIELDS, Params, Strategy
 
+UNKNOWN = "not known"  # stands for an empty sector or size in a choice
 TEXTS = ["name", "sector", "size"]  # everything else is a number
 MIN_HISTORY = 252  # stocks listed for less than a year lack most of the fields
 
@@ -140,7 +141,7 @@ def select(
         if wanted:
             if column not in f or not f[column].astype(bool).any():
                 raise rules.RuleError(f"the {column} of your stocks is not known yet: run {script}")
-            allowed &= eligible[column].isin(wanted)
+            allowed &= eligible[column].replace("", UNKNOWN).isin(wanted)
     masks = pd.DataFrame(
         {
             p.strategy.id: p.strategy.screen(eligible, q).fillna(False).astype(bool) & allowed

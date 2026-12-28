@@ -5,5 +5,6 @@ cd "$(dirname "$0")/.."
 # Take the two values this script needs instead of loading every secret into the environment.
 INGEST_KEY="$(sed -n 's/^INGEST_KEY=//p' .env)"
 PORT="$(sed -n 's/^PORT=//p' .env)"
-export INGEST_KEY SCOUT_URL="http://localhost:${PORT:-8080}"
+STOCKS="$(sed -n 's/^STOCKS=//p' .env)"
+export INGEST_KEY STOCKS SCOUT_URL="http://localhost:${PORT:-8080}"
 exec .venv/bin/python -m scout.collector.sync "$@"

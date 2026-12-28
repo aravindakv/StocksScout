@@ -5,6 +5,7 @@ import stat
 import sys
 from datetime import date, datetime
 
+import httpx
 import pytest
 
 from scout.collector import kite_cli, sync
@@ -216,3 +217,68 @@ def test_minutes_keep_their_time(kite):
     got = cli.minute_candles(1, date(2026, 12, 14), date(2026, 12, 24))
     assert [g[0] for g in got] == ["2026-12-24T09:15:00+05:30", "2026-12-24T09:20:00+05:30"]
     assert "5minute" in cli.calls()[0]
+
+
+LISTED = {
+    s: {"name": s, "instrument_token": i} for i, s in enumerate(["AAA", "BIG", "MID", "GOLDFUND", "BOND"])
+}
+
+
+@pytest.fixture
+def lists(tmp_path, monkeypatch):
+    (tmp_path / "u.csv").write_text("Symbol\nAAA\nGONE\n")
+    monkeypatch.setattr(sync.classes, "SIZES", tmp_path / "sizes.csv")
+    return tmp_path
+
+
+def test_all_companies_but_no_funds_and_bonds(lists):
+    sync.classes.write_sizes({"BIG": "Large", "MID": "Mid", "ONLYBSE": "Small"}, sync.classes.SIZES)
+    # The own list first, then by value. GONE and ONLYBSE are not traded at NSE.
+    assert sync.choose(lists / "u.csv", LISTED, "all") == ["AAA", "BIG", "MID"]
+    assert sync.choose(lists / "u.csv", LISTED, "list") == ["AAA"]
+
+
+def test_the_list_of_companies_is_fetched_once_and_its_absence_does_no_harm(lists, monkeypatch):
+    from scout.collector import downloads
+
+    asked = []
+
+    def client():
+        return httpx.Client(transport=httpx.MockTransport(lambda r: asked.append(r) or httpx.Response(403)))
+
+    monkeypatch.setattr(downloads, "new_client", client)
+    monkeypatch.setattr(downloads, "FOLDER", lists / "dl")
+    assert sync.choose(lists / "u.csv", LISTED, "all") == ["AAA"] and len(asked) == 1
+    assert sync.choose(lists / "u.csv", LISTED, "list") == ["AAA"] and len(asked) == 1
+
+
+def test_the_sync_begins_with_the_most_important(lists, monkeypatch):
+    sync.classes.write_sizes({"MID": "Large", "BIG": "Mid"}, sync.classes.SIZES)
+    order = []
+
+    class Kite(FakeKite):
+        def check_session(self): ...
+        def holdings(self):
+            return []
+
+        def nse_equities(self):
+            return LISTED
+
+        def minute_candles(self, *_):
+            return []
+
+    class Both(FakeScout):
+        def call(self, method, path, body=None):
+            if path == "/instruments":
+                self.stocks = [
+                    {"symbol": i["symbol"], "instrument_token": i["instrument_token"], "last_date": None}
+                    for i in body
+                ]
+            return sorted(self.stocks, key=lambda s: s["symbol"]) if method == "GET" else None
+
+        def put_candles(self, symbol, mode, rows):
+            order.append(symbol)
+            return "ok"
+
+    assert sync.sync(Kite(), Both(), lists / "u.csv", date(2026, 12, 24), "all") == 0
+    assert order == ["AAA", "MID", "BIG"]

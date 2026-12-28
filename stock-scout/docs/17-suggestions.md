@@ -195,7 +195,7 @@ scripts/download.sh all            # all three
 |---|---|---|---|---|
 | `sizes` | [AMFI](https://www.amfiindia.com/otherdata/categorisation-of-stocks) | `data/sizes.csv` | Twice a year; while a new list is due, once a day | Nothing |
 | `news` | [NSE's feed](https://www.nseindia.in/static/rss-feed) | `data/downloads/Online_announcements.xml` | Once an hour at most | Nothing |
-| `accounts` | [IndianAPI](https://indianapi.in) | `data/downloads/my-screen.csv` | Each stock once in 30 days | A free key |
+| `accounts` | [IndianAPI](https://indianapi.in) | `data/downloads/my-screen.csv` | Each stock once in 30 days, or in 90 if there are more than 450 | A free key |
 
 Each one imports what it downloaded. The loader runs all of them by itself (guide 11, section 6).
 
@@ -205,7 +205,7 @@ Each one imports what it downloaded. The loader runs all of them by itself (guid
 
 1. Get a free key at <https://indianapi.in>, and write it into `.env`: `INDIANAPI_KEY=…`
 2. `scripts/download.sh accounts --show INFY` prints the figures of one company and stores the whole answer. Compare them with Screener.in.
-3. `scripts/download.sh accounts` loads all stocks in your list. At one request for each, the 500 free ones a month are enough for a list of about 450. It stops at 450, remembers what it has, and continues next month. `--budget` changes that.
+3. `scripts/download.sh accounts` loads the accounts, the largest companies first. One stock is one request, and 500 a month are free. So it stops at 450, remembers what it has, and continues next month with the next 450. All 2,400 companies take about half a year; the 250 large and mid caps are there after the first run. `--budget` changes that.
 
 Twelve figures are written if they are there: all of the table below except the pledged percentage. Return on equity, return on capital, debt, interest cover and growth are calculated from the yearly statements, so they can differ a little from other websites. What is missing stays empty.
 
@@ -404,6 +404,9 @@ class Memory:
         self.all["requests"][f"{today:%Y-%m}"] = self.used(today) + 1
         self.save()  # before the request, so that a crash cannot hide it
 
+    def known(self, symbol: str) -> bool:
+        return symbol in self.all["stocks"]
+
     def older_than(self, symbol: str, today: date, days: int) -> bool:
         s = self.all["stocks"].get(symbol)
         return s is None or (today - date.fromisoformat(s["day"])).days >= days
@@ -541,7 +544,8 @@ def half_years(today: date) -> Iterable[date]:
     return [e for e in ends if e < today][:2]
 
 
-def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
+def find_sizes(client: httpx.Client, today: date) -> pathlib.Path:
+    """The newest list: from the folder if it is there, otherwise from AMFI."""
     for end in half_years(today):
         path = FOLDER / f"AverageMarketCapitalization{end:%d%b%Y}.xlsx"
         asked = path.with_suffix(".not-yet")
@@ -556,11 +560,26 @@ def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
                 store(asked, b"")
                 log.info("not_published_yet", half_year_until=str(end))
                 continue
-        return use_sizes(scout, path)
+        return path
     raise DownloadProblem(
         "AMFI's list was not found. Download the Excel file from amfiindia.com, "
         "“Categorisation of Stocks”, and import it: scripts/import.sh sizes FILE.xlsx"
     )
+
+
+def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
+    return use_sizes(scout, find_sizes(client, today))
+
+
+def try_to_get_sizes() -> None:
+    """For the sync, which needs the list to know all companies. Without it, the sync goes on with yours."""
+    try:
+        with new_client() as client:
+            classes.write_sizes(
+                classes.read_amfi(find_sizes(client, datetime.now(IST).date())), classes.SIZES
+            )
+    except (DownloadProblem, classes.ListProblem, OSError) as exc:
+        log.warning("no_list_of_companies", reason=str(exc))
 
 
 def use_sizes(scout: Scout, path: pathlib.Path) -> int:
@@ -581,13 +600,18 @@ def use_sizes(scout: Scout, path: pathlib.Path) -> int:
 
 # ---------- accounts ----------
 def accounts(
-    scout: Scout, client: httpx.Client, key: str, today: date, *, older_than: int, budget: int,
+    scout: Scout, client: httpx.Client, key: str, today: date, *, older_than: int | None, budget: int,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:  # fmt: skip
-    wanted = read_universe(UNIVERSE)
+    wanted = classes.in_order(
+        {s["symbol"] for s in scout.call("GET", "/sync-state")}, read_universe(UNIVERSE)
+    )
+    if older_than is None:  # with more stocks than requests in a month, a quarter must be enough
+        older_than = 30 if len(wanted) <= budget else 90
     memory = fundamentals.Memory(FOLDER / "accounts.json")
     api = fundamentals.IndianApi(client, key, sleep=sleep)
     due = [s for s in wanted if memory.older_than(s, today, older_than)]
+    due.sort(key=memory.known)  # what was never asked comes first; otherwise the largest companies
     empty = stopped = 0
     for n, symbol in enumerate(due, 1):
         if memory.used(today) >= budget:
@@ -639,7 +663,7 @@ def main() -> int:
     )
     parser.add_argument("what", choices=["news", "accounts", "sizes", "all"])
     parser.add_argument("--show", metavar="SYMBOL", help="only show the accounts of one stock")
-    parser.add_argument("--older-than", type=int, default=30, metavar="DAYS", help="refresh accounts after")
+    parser.add_argument("--older-than", type=int, metavar="DAYS", help="refresh accounts after")
     parser.add_argument("--budget", type=int, default=450, help="most requests for accounts in a month")
     args = parser.parse_args()
     configure_logging("download")
@@ -695,16 +719,17 @@ exec .venv/bin/python -m scout.collector.downloads "${@:---help}"
 ```
 
 
-**Sectors** need no download of their own. They are the column `Industry` of the NIFTY 500 list that you save as `data/universe.csv` (guide 05). NSE Indices does not allow programs to fetch that list, so save it with your browser, twice a year.
+**Sectors** need no download of their own. They are the column `Industry` of the NIFTY Total Market list that you save as `data/universe.csv` (guide 05). NSE Indices does not allow programs to fetch that list, so save it with your browser, twice a year.
 
 **`scout/collector/classes.py`**
 
 ```python
 """Sector and size of each stock, to spread the money.
 
-Sector: the column "Industry" of data/universe.csv. The NIFTY 500 list of NSE Indices has it already.
+Sector: the column "Industry" of data/universe.csv. The lists of NSE Indices have it already.
 Size: AMFI, the association of the Indian fund houses, ranks all listed companies twice a year. The
 first 100 are large caps, the next 150 mid caps, all others small caps. Funds must use this list.
+The same list says which of the many papers at NSE are companies, and which are funds or bonds.
 """
 
 import csv
@@ -776,7 +801,13 @@ def write_sizes(found: dict[str, str], path: pathlib.Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["Symbol", "Size"])
-        w.writerows(sorted(found.items()))
+        w.writerows(found.items())  # AMFI's order: the most valuable company first
+
+
+def in_order(symbols: set[str], mine: list[str], size_file: pathlib.Path | None = None) -> list[str]:
+    """Your own list first, then the largest companies, so that what matters most is there soonest."""
+    ranked = [*mine, *sizes(size_file or SIZES)]
+    return [s for s in dict.fromkeys(ranked) if s in symbols] + sorted(symbols - set(ranked))
 ```
 
 
@@ -2376,8 +2407,8 @@ def test_writes_the_file_that_the_importer_reads(folder):
 
 def test_the_budget_of_the_month_holds_over_several_runs(folder):
     c, seen = client(lambda r: httpx.Response(200, json=answer(r.url.params["name"])))
-    accounts(Scout("AAA"), c, budget=2)
-    accounts(Scout("AAA"), c, budget=2)
+    accounts(Scout("AAA", "BBB", "CCC"), c, budget=2)
+    accounts(Scout("AAA", "BBB", "CCC"), c, budget=2)
     assert len(seen) == 2
 
 
@@ -2399,7 +2430,7 @@ def test_answers_in_another_form_do_not_eat_the_budget(folder):
         lambda r: httpx.Response(200, json={"companyProfile": {"exchangeCodeNse": r.url.params["name"]}})
     )
     (folder / "universe.csv").write_text("Symbol\n" + "\n".join(f"S{i}" for i in range(20)))
-    assert accounts(Scout("S1"), c) == 1 and len(seen) == 3
+    assert accounts(Scout(*[f"S{i}" for i in range(20)]), c) == 1 and len(seen) == 3
 
 
 FEED = b"""<?xml version="1.0"?><rss version="2.0"><channel><item><title>A</title>
@@ -2452,6 +2483,20 @@ def test_an_interrupted_file_is_not_left_behind(folder):
     assert json.loads((folder / "dl" / "accounts.json").read_text())["requests"] == {"2027-01": 1}
     (folder / "dl" / "accounts.json").write_text("{broken")
     assert fundamentals.Memory(folder / "dl" / "accounts.json").used(TODAY) == 0
+
+
+def test_with_more_stocks_than_requests_each_month_adds_new_ones(folder):
+    """Six stocks, two requests a month: the largest first, and nobody twice before all had their turn."""
+    downloads.classes.write_sizes({f"S{i}": "Large" for i in range(6)}, downloads.classes.SIZES)
+    (folder / "universe.csv").write_text("Symbol\nS5\n")
+    scout = Scout(*[f"S{i}" for i in range(6)])
+    c, seen = client(lambda r: httpx.Response(200, json=answer(r.url.params["name"])))
+    for month in (1, 2, 3):
+        downloads.accounts(
+            scout, c, "k", date(2027, month, 4), older_than=None, budget=2, sleep=lambda _: None
+        )
+    assert [r.url.params["name"] for r in seen] == ["S5", "S0", "S1", "S2", "S3", "S4"]
+    assert len(scout.sent["/accounts"]) == 6  # what was known before is still in the file
 ```
 
 

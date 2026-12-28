@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import structlog
 
+from scout.collector import classes
 from scout.collector.live import market_open
 from scout.collector.sync import Scout, last_complete_day, read_universe
 from scout.common.service import configure_logging
@@ -91,7 +92,10 @@ class Loader:
         """What should have been done by now, each with a mark that changes when it is due again."""
         now = self.now()
         files = tuple(sorted((p.name, p.stat().st_mtime) for p in TRADES.glob("*.csv")))
-        marks: dict[str, Hashable] = {"sync": (last_complete_day(now), UNIVERSE.read_bytes())}
+        companies = classes.SIZES.read_bytes() if classes.SIZES.exists() else b""
+        marks: dict[str, Hashable] = {
+            "sync": (last_complete_day(now), UNIVERSE.read_bytes(), companies, env.get("STOCKS"))
+        }
         if ready:  # the others belong to stocks, so the stocks must be there first
             marks["sizes"] = now.date()
             if files:
@@ -186,7 +190,7 @@ class Loader:
             text = "Kite wants you to sign in. Run this in a terminal: kite auth login"
         elif self.kite and self.kite.name == "sync":
             text = (
-                f"Loading prices: {filled} of {len(states)} stocks"
+                f"Loading prices: {filled:,} of {len(states):,} stocks, the largest companies first"
                 if filled < len(states)
                 else "Updating prices"
             )
@@ -204,7 +208,7 @@ class Loader:
 
 def start(name: str, env: dict[str, str]) -> Process:
     options = [str(p) for p in sorted(TRADES.glob("*.csv"))] if name == "trades" else []
-    settings = {k: env[k] for k in ("INGEST_KEY", "INDIANAPI_KEY") if k in env}
+    settings = {k: env[k] for k in ("INGEST_KEY", "INDIANAPI_KEY", "STOCKS") if k in env}
     module, *fixed = PROGRAMS[name]
     return subprocess.Popen(  # noqa: S603 - fixed programs of this project
         [sys.executable, "-m", f"scout.collector.{module}", *fixed, *options],

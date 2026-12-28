@@ -186,6 +186,9 @@ class Memory:
         self.all["requests"][f"{today:%Y-%m}"] = self.used(today) + 1
         self.save()  # before the request, so that a crash cannot hide it
 
+    def known(self, symbol: str) -> bool:
+        return symbol in self.all["stocks"]
+
     def older_than(self, symbol: str, today: date, days: int) -> bool:
         s = self.all["stocks"].get(symbol)
         return s is None or (today - date.fromisoformat(s["day"])).days >= days

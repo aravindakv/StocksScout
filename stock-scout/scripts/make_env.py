@@ -35,6 +35,9 @@ ANALYST_MODEL=
 DAILY_BUDGET_USD=0.50
 CLAUDE_CALLS_PER_DAY=150
 
+# Which stocks to load: all = every company on NSE; list = only those in data/universe.csv.
+STOCKS=all
+
 # Company accounts for scripts/download.sh, from the free plan of https://indianapi.in (guide 17).
 INDIANAPI_KEY=
 

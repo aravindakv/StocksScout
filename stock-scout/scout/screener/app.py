@@ -39,7 +39,7 @@ from scout.common.resilience import CircuitOpenError, ResilientClient, UpstreamE
 from scout.common.service import create_app, require_internal
 from scout.screener import advice, today
 from scout.screener.backtest import backtest
-from scout.screener.engine import MIN_HISTORY, Part, Recipe, fields_used, frame_from, run
+from scout.screener.engine import MIN_HISTORY, UNKNOWN, Part, Recipe, fields_used, frame_from, run
 from scout.screener.engine import settings as strategy_settings
 from scout.screener.stock_test import stock_test
 from scout_sdk import Strategy
@@ -227,10 +227,8 @@ async def fields() -> dict[str, str]:
 async def classes() -> dict[str, dict[str, int]]:
     """The sectors and sizes that your stocks have, with the number of stocks in each."""
     frame, _, _ = await snapshot.get()
-    return {
-        c: {str(k): int(n) for k, n in frame[c].value_counts().sort_index().items() if k}
-        for c in ("sector", "size")
-    }
+    counts = {c: frame[c].replace("", UNKNOWN).value_counts().sort_index() for c in ("sector", "size")}
+    return {c: {str(k): int(v) for k, v in n.items()} if frame[c].any() else {} for c, n in counts.items()}
 
 
 @api.get("/plugins")

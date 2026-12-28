@@ -112,10 +112,10 @@ async function loadClasses() {
   try { found = await api("GET", "/classes"); } catch { /* no prices yet */ }
   const ticks = (place, counts, order) => {
     const before = ticked(place);
-    $(place).replaceChildren(...order.map((name) => el("label", {}, el("input", { type: "checkbox", value: name, checked: before.includes(name) }), ` ${name} (${counts[name]})`)));
+    $(place).replaceChildren(...order.map((name) => el("label", {}, el("input", { type: "checkbox", value: name, checked: before.includes(name) }), ` ${name} (${number(counts[name])})`)));
   };
-  ticks("#sizes", found.size, ["Large", "Mid", "Small"].filter((s) => found.size[s]));
-  ticks("#sectors", found.sector, Object.keys(found.sector));
+  ticks("#sizes", found.size, ["Large", "Mid", "Small", "not known"].filter((s) => found.size[s]));
+  ticks("#sectors", found.sector, Object.keys(found.sector).sort((a, b) => (a === "not known") - (b === "not known")));
   if (!$("#sizes").children.length) $("#sizes").replaceChildren(el("p", { className: "note", textContent: "Large, mid or small is not known yet. Run scripts/download.sh sizes." }));
   if (!$("#sectors").children.length) $("#sectors").replaceChildren(el("p", { className: "note", textContent: "The sectors are not known yet. They come from the column Industry in data/universe.csv." }));
 }

@@ -1,8 +1,9 @@
 """Sector and size of each stock, to spread the money.
 
-Sector: the column "Industry" of data/universe.csv. The NIFTY 500 list of NSE Indices has it already.
+Sector: the column "Industry" of data/universe.csv. The lists of NSE Indices have it already.
 Size: AMFI, the association of the Indian fund houses, ranks all listed companies twice a year. The
 first 100 are large caps, the next 150 mid caps, all others small caps. Funds must use this list.
+The same list says which of the many papers at NSE are companies, and which are funds or bonds.
 """
 
 import csv
@@ -74,4 +75,10 @@ def write_sizes(found: dict[str, str], path: pathlib.Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["Symbol", "Size"])
-        w.writerows(sorted(found.items()))
+        w.writerows(found.items())  # AMFI's order: the most valuable company first
+
+
+def in_order(symbols: set[str], mine: list[str], size_file: pathlib.Path | None = None) -> list[str]:
+    """Your own list first, then the largest companies, so that what matters most is there soonest."""
+    ranked = [*mine, *sizes(size_file or SIZES)]
+    return [s for s in dict.fromkeys(ranked) if s in symbols] + sorted(symbols - set(ranked))

@@ -93,6 +93,7 @@ Prices can always be loaded again. What you would miss are your saved strategies
 | `not_downloaded … answered 403` | The site refuses programs | Save the file with your browser and use `scripts/import.sh` |
 | `three answers without figures` | The free service changed its answers | `scripts/download.sh accounts --show INFY`, and look at the stored answer |
 | The tax shows two amounts | The day of the purchase is not known | Guide 16, "The tax of a sale" |
+| `only_your_list` in the sync output | AMFI's list of companies could not be loaded | `scripts/download.sh sizes`, or by hand (guide 17); then sync |
 | `not_on_nse` in the sync output | Symbol renamed or delisted | Update `data/universe.csv` |
 | `no market data yet` | Nothing loaded yet | `scripts/loader.sh status`; by hand `scripts/sync.sh`, or `scripts/sync.sh --demo` for invented stocks |
 | `run scripts/make_env.py first` | No `.env` | Create it |
