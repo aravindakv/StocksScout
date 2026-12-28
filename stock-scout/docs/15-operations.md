@@ -2,27 +2,19 @@
 
 ## The daily routine
 
-After 16:00 on a trading day:
-
 ```bash
-kite auth login          # once a day
-scripts/sync.sh
+kite auth login          # once a day, in the morning if you want live prices
 ```
 
-During market hours, if you want live prices: `scripts/live.sh`. After results season: import new accounts (guide 17).
+That is all, if the loader is installed (guide 11, section 6). Open <http://localhost:8080>. A line at the top says what is being loaded, or that Kite wants you to sign in. The date beside the title is the date of the prices.
 
-Then open <http://localhost:8080>. The top line shows the date of the prices. If it is not the last trading day, the sync has not run or did not finish.
+| Command | What it does |
+|---|---|
+| `scripts/loader.sh status` | Is it running, and what did it do last |
+| `scripts/loader.sh log` | Follow every step |
+| `scripts/loader.sh stop`, `start`, `restart` | For tests with invented stocks, or after a change in the code |
 
-### Let the sync start by itself
-
-If you sign in to Kite during the day anyway, cron can do the rest. Run `crontab -e` and add these lines with your own paths:
-
-```text
-PATH=/home/YOU/.local/bin:/usr/local/bin:/usr/bin:/bin
-30 18 * * 1-5 /home/YOU/projects/stock-scout/scripts/sync.sh >> /home/YOU/stock-scout-sync.log 2>&1
-```
-
-Without a valid session it stops with exit code 2 and changes nothing.
+By hand, without the loader: `scripts/sync.sh` after 16:00, `scripts/live.sh` during market hours, and `scripts/download.sh all`.
 
 ## Backups
 
@@ -102,7 +94,7 @@ Prices can always be loaded again. What you would miss are your saved strategies
 | `three answers without figures` | The free service changed its answers | `scripts/download.sh accounts --show INFY`, and look at the stored answer |
 | The tax shows two amounts | The day of the purchase is not known | Guide 16, "The tax of a sale" |
 | `not_on_nse` in the sync output | Symbol renamed or delisted | Update `data/universe.csv` |
-| `no market data yet` | Nothing loaded | `scripts/sync.sh` or `scripts/sync.sh --demo` |
+| `no market data yet` | Nothing loaded yet | `scripts/loader.sh status`; by hand `scripts/sync.sh`, or `scripts/sync.sh --demo` for invented stocks |
 | `run scripts/make_env.py first` | No `.env` | Create it |
 | `password authentication failed` in the logs | `.env` was replaced, the database is older | Restore the old `.env`, or `docker compose down --volumes` and start again |
 | `port is already allocated` | Port 8080 is taken | Set `PORT=8070` in `.env`. The order desk uses 8090 |

@@ -197,12 +197,7 @@ scripts/download.sh all            # all three
 | `news` | [NSE's feed](https://www.nseindia.in/static/rss-feed) | `data/downloads/Online_announcements.xml` | Once an hour at most | Nothing |
 | `accounts` | [IndianAPI](https://indianapi.in) | `data/downloads/my-screen.csv` | Each stock once in 30 days | A free key |
 
-Each one imports what it downloaded. To run them by themselves on weekdays, add this with `crontab -e`, with your own folder:
-
-```text
-5 10-18 * * 1-5  cd ~/my-scout && scripts/download.sh news      >> ~/scout-downloads.log 2>&1
-0 20 * * 1-5     cd ~/my-scout && scripts/download.sh all       >> ~/scout-downloads.log 2>&1
-```
+Each one imports what it downloaded. The loader runs all of them by itself (guide 11, section 6).
 
 **Why not Screener.in itself?** Exporting a screen there [belongs to the paid plan](https://support.screener.in/article/28-export-screen-results), and it offers no interface for programs. So the accounts come from a service that is made for programs, and the result has the form of a Screener.in export. If you have the paid plan, your own export works as well.
 
@@ -529,12 +524,13 @@ def news(scout: Scout, client: httpx.Client) -> int:
     path = FOLDER / "Online_announcements.xml"
     if fresh(path, NEWS_EVERY):
         log.info("still_fresh", file=str(path), hint="NSE is asked once an hour at most")
-        return 0
-    content = fetch(NEWS_URL, client)
-    if not content or b"<rss" not in content[:2000]:
-        raise DownloadProblem("NSE did not send its feed. Save it with your browser instead")
-    store(path, content)
-    log.info("downloaded", file=str(path), kilobytes=len(content) // 1000)
+    else:
+        content = fetch(NEWS_URL, client)
+        if not content or b"<rss" not in content[:2000]:
+            raise DownloadProblem("NSE did not send its feed. Save it with your browser instead")
+        store(path, content)
+        log.info("downloaded", file=str(path), kilobytes=len(content) // 1000)
+    # Also a file from before: the database can be newer than the file.
     return import_news(scout, [path], pathlib.Path("data/feeds.txt"), UNIVERSE)
 
 

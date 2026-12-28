@@ -145,6 +145,15 @@ def test_sectors_and_sizes(web):
     assert {r["symbol"] for r in large} <= {r["symbol"] for r in everything}
 
 
+def test_the_loader_reports_to_the_page_with_its_key_only(web):
+    text = pathlib.Path(".env").read_text()
+    key = next(x.split("=", 1)[1] for x in text.splitlines() if x.startswith("INGEST_KEY="))
+    report = {"text": "Loading prices: 1 of 2 stocks", "login": False, "busy": True}
+    assert httpx.put(URL + "/api/ingest/loader", json=report).status_code == 401
+    r = httpx.put(URL + "/api/ingest/loader", json=report, headers={"authorization": f"Bearer {key}"})
+    assert r.status_code == 200 and web.get("/api/loader").json() == report
+
+
 def test_the_tax_of_a_sale(web):
     held = {h["symbol"]: h["quantity"] for h in web.get("/api/holdings").json()}
     r = web.post("/api/tax", json={"lines": [{"symbol": s, "quantity": q} for s, q in held.items()]}).json()

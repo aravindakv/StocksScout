@@ -29,6 +29,7 @@ function show(view) {
   $("#login").hidden = view !== "login";
   $("#app").hidden = view !== "app";
   $("#logout").hidden = view !== "app";
+  if (view !== "app") $("#loader").hidden = true;
   // Hiding is a convenience. The gateway checks every request itself.
   document.querySelectorAll("[data-needs]").forEach((n) => { n.hidden = view !== "app" || !may(n.dataset.needs); });
 }
@@ -102,7 +103,7 @@ async function load(selected) {
   $("#parts").replaceChildren();
   addPart(selected);
   show("app");
-  await loadClasses();
+  await Promise.all([loadClasses(), askLoader()]);
 }
 
 /** The sectors and sizes to choose from. Without them the page works as before. */
@@ -317,6 +318,25 @@ function openGraph(symbol) {
 
 /** The name of a stock, as a button that opens its graph. */
 const stock = (symbol, name = "") => el("button", { type: "button", className: "stock-name", textContent: symbol, title: name ? `${name}: show the graph` : "Show the graph", onclick: () => openGraph(symbol) });
+
+// ---------- the loader on the computer ----------
+let wasBusy = false;
+
+/** Says what is being loaded, or that Kite wants a sign-in. When a load ends, the choices are renewed. */
+async function askLoader() {
+  if (document.hidden || $("#app").hidden) return;
+  let s = { text: "", login: false, busy: false };
+  try { s = await api("GET", "/loader"); } catch { /* the page works without it */ }
+  $("#loader").textContent = s.text;
+  $("#loader").hidden = !s.text || $("#app").hidden;
+  $("#loader").classList.toggle("login", s.login);
+  if (wasBusy && !s.busy) {
+    await loadClasses();
+    setTimeout(loadClasses, 65_000); // the screener keeps its copy of the prices for a minute
+  }
+  wasBusy = s.busy;
+}
+setInterval(askLoader, 10_000);
 
 // ---------- live prices ----------
 const liveCell = (symbol) => { const c = el("td", { className: "live", hidden: true }); c.dataset.symbol = symbol; return c; };

@@ -103,6 +103,7 @@ build/
 backups/
 old-files/
 data/downloads/
+data/trades/
 ```
 
 

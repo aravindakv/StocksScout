@@ -1606,7 +1606,7 @@ Kite does not say when you bought, and the tax depends on it. So import your tra
 
 1. In Zerodha Console, open Reports, Tradebook. Choose the segment Equity and a year, and [download the CSV](https://support.zerodha.com/category/console/reports/articles/where-can-i-see-all-the-trades-i-ve-taken-for-a-particular-period).
 2. Do that for each year since your first purchase.
-3. `scripts/import.sh trades ~/Downloads/tradebook-*.csv`
+3. Copy the files to `data/trades/`. The loader imports them. By hand: `scripts/import.sh trades ~/Downloads/tradebook-*.csv`
 
 | What you see | Meaning |
 |---|---|

@@ -125,6 +125,45 @@ def test_graphs_of_every_period(web):
     assert web.get("/static/chart.js").status_code == 200
 
 
+def test_the_backtest_shows_what_is_left_after_tax(web):
+    body = {"strategy_id": "momentum_12_1", "min_turnover_cr": 0}
+    r = web.post("/api/backtests", json=body | {"amount": 1_000_000}).json()["after_tax"]
+    assert r["amount"] == 1_000_000 and r["after"]["value"] <= r["before"]["value"] and r["years"]
+    refused = web.post("/api/backtests", json=body | {"sizes": ["Large"]})
+    assert refused.status_code == 422 and "looking into the future" in refused.json()["detail"]
+
+
+def test_sectors_and_sizes(web):
+    there = web.get("/api/classes").json()
+    assert sum(there["sector"].values()) == 60 and there["size"] == {"Large": 20, "Mid": 20, "Small": 20}
+    body = {"strategy_id": "low_volatility_trend", "min_turnover_cr": 0, "limit": 100}
+    everything = web.post("/api/screens", json=body).json()["rows"]
+    large = web.post("/api/screens", json=body | {"sizes": ["Large"], "per_sector": 1}).json()["rows"]
+    assert (
+        large and {r["size"] for r in large} == {"Large"} and len({r["sector"] for r in large}) == len(large)
+    )
+    assert {r["symbol"] for r in large} <= {r["symbol"] for r in everything}
+
+
+def test_the_loader_reports_to_the_page_with_its_key_only(web):
+    text = pathlib.Path(".env").read_text()
+    key = next(x.split("=", 1)[1] for x in text.splitlines() if x.startswith("INGEST_KEY="))
+    report = {"text": "Loading prices: 1 of 2 stocks", "login": False, "busy": True}
+    assert httpx.put(URL + "/api/ingest/loader", json=report).status_code == 401
+    r = httpx.put(URL + "/api/ingest/loader", json=report, headers={"authorization": f"Bearer {key}"})
+    assert r.status_code == 200 and web.get("/api/loader").json() == report
+
+
+def test_the_tax_of_a_sale(web):
+    held = {h["symbol"]: h["quantity"] for h in web.get("/api/holdings").json()}
+    r = web.post("/api/tax", json={"lines": [{"symbol": s, "quantity": q} for s, q in held.items()]}).json()
+    by = {x["symbol"]: x for x in r["lines"]}
+    assert by["DEMO01"]["short_quantity"] == 0 and by["DEMO03"]["short_quantity"] == held["DEMO03"] / 2
+    assert (
+        by["DEMO02"]["wait"]["saves"] > 0 and not by["DEMO04"]["dates_known"] and r["tax_if_long"] < r["tax"]
+    )
+
+
 def test_chosen_stocks_on_the_past(web):
     top = web.post("/api/screens", json={"strategy_id": "momentum_12_1"}).json()["rows"]
     body = {"strategy_id": "momentum_12_1", "symbols": [r["symbol"] for r in top[:3]]}

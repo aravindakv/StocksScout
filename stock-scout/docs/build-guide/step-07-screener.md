@@ -1122,7 +1122,10 @@ class Snapshot:
                     log.warning("serving_stale_features", as_of=str(self.as_of))
                 else:
                     if body["as_of"] is None:
-                        raise HTTPException(409, "no market data yet: run the collector first")
+                        raise HTTPException(
+                            409,
+                            "no market data yet. The loader brings it (scripts/loader.sh status), or run scripts/sync.sh",
+                        )
                     self.frame, self.as_of = (
                         frame_from(body["rows"], plugins.current.fields),
                         date.fromisoformat(body["as_of"]),

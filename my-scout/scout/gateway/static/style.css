@@ -88,6 +88,8 @@ td.left { white-space: normal; min-width: 13rem; font-size: .92rem; }
 /* end of graph */
 dialog { width: min(60rem, calc(100vw - 1.5rem)); max-height: calc(100vh - 1.5rem); padding: 1.1rem 1.4rem 1.4rem; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 dialog::backdrop { background: rgb(0 0 0 / .45); }
+#loader { margin: 0; padding: .5rem 1.5rem; border-bottom: 1px solid var(--line); background: var(--panel); color: var(--soft); }
+#loader.login { color: var(--warn); font-weight: 600; }
 .back { position: sticky; top: .6rem; z-index: 1; margin-bottom: .9rem; background: var(--panel) !important; }
 .ticks { margin: .6rem 0; }
 .ticks label { display: flex; align-items: center; gap: .5rem; margin: .3rem 0; color: var(--ink); }

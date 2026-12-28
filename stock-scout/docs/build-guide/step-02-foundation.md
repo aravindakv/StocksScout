@@ -131,6 +131,14 @@ class Quote(Strict):
     )
 
 
+class LoaderReport(Strict):
+    """What the loader on the computer is doing, for the web page."""
+
+    text: str = Field(default="", max_length=300)
+    login: bool = False  # Kite wants a new sign-in
+    busy: bool = False
+
+
 class Accounts(Strict):
     """Figures of one company, named as in extra_fields.ACCOUNT_FIELDS."""
 

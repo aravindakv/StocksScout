@@ -89,12 +89,13 @@ def news(scout: Scout, client: httpx.Client) -> int:
     path = FOLDER / "Online_announcements.xml"
     if fresh(path, NEWS_EVERY):
         log.info("still_fresh", file=str(path), hint="NSE is asked once an hour at most")
-        return 0
-    content = fetch(NEWS_URL, client)
-    if not content or b"<rss" not in content[:2000]:
-        raise DownloadProblem("NSE did not send its feed. Save it with your browser instead")
-    store(path, content)
-    log.info("downloaded", file=str(path), kilobytes=len(content) // 1000)
+    else:
+        content = fetch(NEWS_URL, client)
+        if not content or b"<rss" not in content[:2000]:
+            raise DownloadProblem("NSE did not send its feed. Save it with your browser instead")
+        store(path, content)
+        log.info("downloaded", file=str(path), kilobytes=len(content) // 1000)
+    # Also a file from before: the database can be newer than the file.
     return import_news(scout, [path], pathlib.Path("data/feeds.txt"), UNIVERSE)
 
 

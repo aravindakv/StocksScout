@@ -268,6 +268,7 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from scout.common.config import CommonSettings
 from scout.common.contracts import (
@@ -285,6 +286,7 @@ from scout.common.contracts import (
     IdempotencyKey,
     Instrument,
     LineReport,
+    LoaderReport,
     MinuteBatch,
     NewsItem,
     PlanDraft,
@@ -473,6 +475,16 @@ async def strategies() -> Any:
 @api.get("/fields", dependencies=[needs(P.SCREENS_RUN)])
 async def fields() -> Any:
     return await screener.request("GET", "/v1/fields")
+
+
+@api.get("/loader", dependencies=[needs(P.SCREENS_RUN)])
+async def loader_status() -> LoaderReport:
+    """Empty if the loader does not run, or has not been heard of for a minute."""
+    try:
+        text = await redis.get("loader")
+    except RedisError:
+        text = None
+    return LoaderReport.model_validate_json(text) if text else LoaderReport()
 
 
 @api.get("/classes", dependencies=[needs(P.SCREENS_RUN)])
@@ -715,6 +727,12 @@ async def put_news(items: Annotated[list[NewsItem], Body(max_length=3000)]) -> A
     return await market.request("PUT", "/v1/news", json=[i.model_dump(mode="json") for i in items])
 
 
+@ingest.put("/loader")
+async def put_loader(report: LoaderReport) -> dict[str, str]:
+    await redis.set("loader", report.model_dump_json(), ex=60)
+    return {"status": "ok"}
+
+
 @ingest.get("/sync-state")
 async def sync_state() -> Any:
     return await market.request("GET", "/v1/sync-state")
@@ -765,6 +783,7 @@ The page. It has no framework and no build step. For the style sheet, `check.py 
   <button id="system" class="quiet" data-needs="system:read" hidden>System</button>
   <button id="logout" class="quiet" hidden>Sign out</button>
 </header>
+<p id="loader" role="status" hidden></p>
 
 <main id="login" hidden>
   <form id="login-form" class="narrow">
@@ -869,6 +888,7 @@ function show(view) {
   $("#login").hidden = view !== "login";
   $("#app").hidden = view !== "app";
   $("#logout").hidden = view !== "app";
+  if (view !== "app") $("#loader").hidden = true;
   // Hiding is a convenience. The gateway checks every request itself.
   document.querySelectorAll("[data-needs]").forEach((n) => { n.hidden = view !== "app" || !may(n.dataset.needs); });
 }
@@ -942,7 +962,7 @@ async function load(selected) {
   $("#parts").replaceChildren();
   addPart(selected);
   show("app");
-  await loadClasses();
+  await Promise.all([loadClasses(), askLoader()]);
 }
 
 /** The sectors and sizes to choose from. Without them the page works as before. */
@@ -1157,6 +1177,25 @@ function openGraph(symbol) {
 
 /** The name of a stock, as a button that opens its graph. */
 const stock = (symbol, name = "") => el("button", { type: "button", className: "stock-name", textContent: symbol, title: name ? `${name}: show the graph` : "Show the graph", onclick: () => openGraph(symbol) });
+
+// ---------- the loader on the computer ----------
+let wasBusy = false;
+
+/** Says what is being loaded, or that Kite wants a sign-in. When a load ends, the choices are renewed. */
+async function askLoader() {
+  if (document.hidden || $("#app").hidden) return;
+  let s = { text: "", login: false, busy: false };
+  try { s = await api("GET", "/loader"); } catch { /* the page works without it */ }
+  $("#loader").textContent = s.text;
+  $("#loader").hidden = !s.text || $("#app").hidden;
+  $("#loader").classList.toggle("login", s.login);
+  if (wasBusy && !s.busy) {
+    await loadClasses();
+    setTimeout(loadClasses, 65_000); // the screener keeps its copy of the prices for a minute
+  }
+  wasBusy = s.busy;
+}
+setInterval(askLoader, 10_000);
 
 // ---------- live prices ----------
 const liveCell = (symbol) => { const c = el("td", { className: "live", hidden: true }); c.dataset.symbol = symbol; return c; };
@@ -1863,6 +1902,8 @@ td.left { white-space: normal; min-width: 13rem; font-size: .92rem; }
 /* end of graph */
 dialog { width: min(60rem, calc(100vw - 1.5rem)); max-height: calc(100vh - 1.5rem); padding: 1.1rem 1.4rem 1.4rem; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 dialog::backdrop { background: rgb(0 0 0 / .45); }
+#loader { margin: 0; padding: .5rem 1.5rem; border-bottom: 1px solid var(--line); background: var(--panel); color: var(--soft); }
+#loader.login { color: var(--warn); font-weight: 600; }
 .back { position: sticky; top: .6rem; z-index: 1; margin-bottom: .9rem; background: var(--panel) !important; }
 .ticks { margin: .6rem 0; }
 .ticks label { display: flex; align-items: center; gap: .5rem; margin: .3rem 0; color: var(--ink); }
@@ -1983,6 +2024,7 @@ EXPECTED = {
     "GET /api/quotes": P.SCREENS_RUN,
     "GET /api/chart/{symbol}": P.SCREENS_RUN,
     "GET /api/classes": P.SCREENS_RUN,
+    "GET /api/loader": P.SCREENS_RUN,
     "POST /api/tax": P.ORDERS_PLAN,
     "POST /api/advice": P.ADVICE_READ,
     "POST /api/advice/explain": P.ADVICE_READ,

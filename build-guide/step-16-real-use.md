@@ -7,26 +7,27 @@
 **More about it:** `docs/05-kite-account.md`, sections 5 and 6
 
 ```bash
-kite auth login
-scripts/sync.sh
+kite auth login                       # once a day
+docker compose up -d --build --wait
+scripts/loader.sh status              # installed in step 14; it loads everything by itself
 ```
+
+Without the loader, `scripts/sync.sh` loads the prices once.
 
 **Check:** the page shows the date of the last trading day. Pick three stocks and compare close, 52-week high and 200-day average with a chart in Kite. They must agree closely.
 
-Then replace the 27 example stocks in `data/universe.csv` with your own list, and sync again.
+Then replace the 27 example stocks in `data/universe.csv` with your own list. The loader notices the change.
 
 ## Part B: Live prices, accounts, news, suggestions
 
 **More about it:** `docs/17-suggestions.md`
 
 ```bash
-scripts/live.sh                       # during market hours
-scripts/download.sh sizes             # large, mid, small caps from AMFI; no account needed
-scripts/download.sh news              # NSE's announcements; no account needed
-scripts/download.sh accounts --show INFY    # needs a free key, see below
-scripts/download.sh accounts
-scripts/import.sh trades ~/Downloads/tradebook-*.csv       # from Zerodha Console, for the tax
+scripts/download.sh accounts --show INFY           # needs a free key, see below
+cp ~/Downloads/tradebook-*.csv data/trades/         # from Zerodha Console, for the tax
 ```
+
+The loader does the rest: live prices during market hours, sizes from AMFI and accounts once a day, NSE's announcements every hour, and your tradebooks. Each has its own command as well (guide 17).
 
 For the accounts, get a free key at <https://indianapi.in> and write it into `.env`: `INDIANAPI_KEY=…`. The free plan has 500 requests a month, one for each stock. **Look at the first `--show` before you load the rest:** this program was written after public descriptions of the answers and has never seen a real one.
 

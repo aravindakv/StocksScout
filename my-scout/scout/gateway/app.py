@@ -26,6 +26,7 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from scout.common.config import CommonSettings
 from scout.common.contracts import (
@@ -43,6 +44,7 @@ from scout.common.contracts import (
     IdempotencyKey,
     Instrument,
     LineReport,
+    LoaderReport,
     MinuteBatch,
     NewsItem,
     PlanDraft,
@@ -231,6 +233,16 @@ async def strategies() -> Any:
 @api.get("/fields", dependencies=[needs(P.SCREENS_RUN)])
 async def fields() -> Any:
     return await screener.request("GET", "/v1/fields")
+
+
+@api.get("/loader", dependencies=[needs(P.SCREENS_RUN)])
+async def loader_status() -> LoaderReport:
+    """Empty if the loader does not run, or has not been heard of for a minute."""
+    try:
+        text = await redis.get("loader")
+    except RedisError:
+        text = None
+    return LoaderReport.model_validate_json(text) if text else LoaderReport()
 
 
 @api.get("/classes", dependencies=[needs(P.SCREENS_RUN)])
@@ -471,6 +483,12 @@ async def put_accounts(items: Annotated[list[Accounts], Body(max_length=3000)]) 
 @ingest.put("/news")
 async def put_news(items: Annotated[list[NewsItem], Body(max_length=3000)]) -> Any:
     return await market.request("PUT", "/v1/news", json=[i.model_dump(mode="json") for i in items])
+
+
+@ingest.put("/loader")
+async def put_loader(report: LoaderReport) -> dict[str, str]:
+    await redis.set("loader", report.model_dump_json(), ex=60)
+    return {"status": "ok"}
 
 
 @ingest.get("/sync-state")

@@ -1,8 +1,8 @@
 """Reads headlines from RSS and Atom files and finds the company they belong to.
 
 Files that you saved in your browser always work. Addresses in data/feeds.txt are fetched as well.
-Add only feeds whose terms allow automatic reading: the National Stock Exchange, for example,
-publishes feeds for readers, but its terms of use forbid automated collection.
+Add only feeds that are offered for automatic reading. The one of the National Stock Exchange has its
+own program, scripts/download.sh news, which asks once an hour at most.
 """
 
 import pathlib
