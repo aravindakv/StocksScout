@@ -211,7 +211,10 @@ def main() -> int:
     jobs: dict[str, Callable[[], int]] = {}
     with new_client() as client:
         if args.what in ("accounts", "all") and not key:
-            hint = "get a free key at https://indianapi.in and write it into .env: INDIANAPI_KEY=…"
+            hint = (
+                "get a free key at https://indianapi.in and write it into .env: INDIANAPI_KEY=… "
+                "(with scripts/alone.py: export INDIANAPI_KEY=…)"
+            )
             if args.what == "accounts":
                 sys.exit(hint)
             log.warning("accounts_skipped", hint=hint)

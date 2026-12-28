@@ -897,6 +897,9 @@ before the rest exists. For learning only: the running system uses docker-compos
   .venv/bin/python scripts/alone.py marketdata               start a service (Ctrl+C stops it); also
                                                              screener, agents, worker, orders, gateway
   .venv/bin/python scripts/alone.py load                     send 60 invented stocks to market data
+  .venv/bin/python scripts/alone.py sync                     real prices instead, after `kite auth login`; also
+                                                             download, import and live. They need the
+                                                             gateway, and take the options of scripts/*.sh
   .venv/bin/python scripts/alone.py call screener POST /v1/screens '{"strategy_id": "golden_cross"}'
 """
 
@@ -909,6 +912,7 @@ from datetime import date
 
 import httpx
 
+PROGRAMS = {"sync": "sync", "download": "downloads", "import": "imports", "live": "live"}  # from step 12 on
 PORTS = {"marketdata": 8001, "screener": 8002, "agents": 8003, "orders": 8004, "gateway": 8005}
 TOKEN = "only-for-trying-one-service-alone"  # noqa: S105 - protects invented data on this computer
 DB = "localhost:55432/scout"
@@ -973,6 +977,9 @@ def main(args: list[str]) -> int:
             load()
         case ["call", service, method, path, *body] if service in PORTS and len(body) < 2:
             return call(service, method, path, *body)
+        case [program, *options] if program in PROGRAMS:
+            env = os.environ | {"SCOUT_URL": f"http://127.0.0.1:{PORTS['gateway']}", "INGEST_KEY": TOKEN}
+            return run([f"scout.collector.{PROGRAMS[program]}", *options], env)
         case ["worker"]:
             return run(["scout.agents.worker"], environment("agents"))
         case [service] if service in PORTS:
@@ -990,9 +997,8 @@ def main(args: list[str]) -> int:
                 )
                 env["SCOUT_PASSWORD_HASH"] = hash_password(password)
                 env |= {
-                    k: secrets.token_urlsafe(32)
-                    for k in ("SESSION_SECRET", "INGEST_KEY", "DESK_KEY", "BRIDGE_KEY")
-                }
+                    k: secrets.token_urlsafe(32) for k in ("SESSION_SECRET", "DESK_KEY", "BRIDGE_KEY")
+                } | {"INGEST_KEY": TOKEN}
             port = str(PORTS[service])
             return run(["uvicorn", f"scout.{service}.app:app", "--port", port, "--no-access-log"], env)
         case _:

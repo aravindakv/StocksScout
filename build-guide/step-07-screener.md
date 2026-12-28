@@ -2233,7 +2233,7 @@ Three experiments:
 
 | You see | Do this |
 |---|---|
-| HTTP 422, `the sector of your stocks is not known yet` | Run `scripts/alone.py load` again. It also sends sectors and sizes |
+| HTTP 422, `the sector of your stocks is not known yet` | Run `scripts/alone.py load` again and wait a minute. It also sends sectors and sizes |
 | HTTP 409, `no market data yet` | Run `scripts/alone.py load` |
 | HTTP 502 or 503 | Market data does not run, or its circuit is open. Start it and wait 30 seconds |
 

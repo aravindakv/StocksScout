@@ -1655,7 +1655,10 @@ def main() -> int:
     jobs: dict[str, Callable[[], int]] = {}
     with new_client() as client:
         if args.what in ("accounts", "all") and not key:
-            hint = "get a free key at https://indianapi.in and write it into .env: INDIANAPI_KEY=…"
+            hint = (
+                "get a free key at https://indianapi.in and write it into .env: INDIANAPI_KEY=… "
+                "(with scripts/alone.py: export INDIANAPI_KEY=…)"
+            )
             if args.what == "accounts":
                 sys.exit(hint)
             log.warning("accounts_skipped", hint=hint)
@@ -2751,12 +2754,29 @@ items, skipped = from_screen(pathlib.Path(sys.argv[1]))
 print(len(items), 'companies; first:', items[0]); print('skipped columns:', skipped)" ~/Downloads/my-screen.csv
 ```
 
-The sync itself needs the running system. You use it in steps 14 and 16.
+### Real data on the page, before Docker
+
+The scripts in `scripts/*.sh` need the system of step 14. Until then, `scripts/alone.py` starts the same programs. Let market data, screener, orders and gateway run, each in its own terminal, then:
+
+```bash
+kite auth login
+.venv/bin/python scripts/alone.py sync                      # real prices, holdings and sectors
+.venv/bin/python scripts/alone.py download sizes            # large, mid, small caps
+.venv/bin/python scripts/alone.py download news             # NSE's announcements
+export INDIANAPI_KEY=…                                      # your free key from https://indianapi.in
+.venv/bin/python scripts/alone.py download accounts --show INFY
+.venv/bin/python scripts/alone.py download accounts
+.venv/bin/python scripts/alone.py import trades ~/Downloads/tradebook-*.csv
+```
+
+The real stocks take the place of the invented ones. Wait a minute, because the screener keeps its copy for that long, then reload the page. The throwaway database forgets everything when it stops; `scripts/alone.py load` brings the invented stocks back.
 
 ## If it fails
 
 | You see | Do this |
 |---|---|
+| The columns Sector and Size show “–” | `scripts/alone.py call screener GET /v1/classes` shows what is known. No sectors: the column `Industry` is missing in `data/universe.csv`, or `sync` was not run. No sizes: run `download sizes` |
+| `Stock Scout does not answer` | The gateway is not running |
 | `Run kite auth login` | The session ends at about 06:00 every day. Sign in again |
 | `kite is not installed or not on PATH` | `docs/02-install-tools.md`, section 3 |
 
