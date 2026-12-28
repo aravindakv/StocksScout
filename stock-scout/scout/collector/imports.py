@@ -1,9 +1,11 @@
-"""Imports company accounts and news.
+"""Imports company accounts, news, your trades and the sizes of companies.
 
 scripts/import.sh accounts screen.csv                      a screen exported from Screener.in
 scripts/import.sh accounts Infosys.xlsx --symbol INFY      the Excel file of one company
 scripts/import.sh news announcements.xml                   a feed that you saved in your browser
 scripts/import.sh news                                     the feeds listed in data/feeds.txt
+scripts/import.sh trades tradebook-*.csv                   your trades from Zerodha Console, for the tax
+scripts/import.sh sizes AverageMarketCap.xlsx              AMFI's list of large, mid and small caps
 """
 
 import argparse
@@ -14,7 +16,7 @@ from urllib.parse import urlsplit
 
 import structlog
 
-from scout.collector import accounts, news
+from scout.collector import accounts, news, trades
 from scout.collector.sync import Scout, explain_errors, from_environment
 from scout.common.service import configure_logging
 
@@ -68,20 +70,48 @@ def import_news(scout: Scout, files: list[pathlib.Path], feeds: pathlib.Path, un
     return failed
 
 
+def import_trades(scout: Scout, files: list[pathlib.Path]) -> int:
+    failed = 0
+    for path in files:
+        try:
+            items = trades.read(path)
+        except (trades.TradebookProblem, OSError, UnicodeDecodeError) as exc:
+            log.error("not_imported", file=path.name, reason=str(exc))
+            failed = 1
+            continue
+        new = sum(
+            scout.call("PUT", "/trades", items[i : i + 3000])["new"] for i in range(0, len(items), 3000)
+        )
+        days = [i["day"] for i in items]
+        log.info(
+            "trades_imported", file=path.name, trades=len(items), new=new, first=min(days), last=max(days)
+        )
+    return failed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("what", choices=["accounts", "news"])
+    parser.add_argument("what", choices=["accounts", "news", "trades", "sizes"])
     parser.add_argument("files", nargs="*", type=pathlib.Path)
     parser.add_argument("--symbol", help="NSE symbol, for the Excel file of one company")
     args = parser.parse_args()
     configure_logging("import")
-    if args.what == "accounts" and not args.files:
-        sys.exit("Name at least one file from Screener.in.")
+    if args.what != "news" and not args.files:
+        sys.exit("Name at least one file.")
     scout = from_environment()
     if args.what == "accounts":
         return import_accounts(scout, args.files, args.symbol)
+    if args.what == "trades":
+        return import_trades(scout, args.files)
+    if args.what == "sizes":
+        from scout.collector.downloads import classes, use_sizes
+
+        try:
+            return use_sizes(scout, args.files[0])
+        except (classes.ListProblem, OSError) as exc:
+            sys.exit(str(exc))
     return import_news(scout, args.files, pathlib.Path("data/feeds.txt"), pathlib.Path("data/universe.csv"))
 
 

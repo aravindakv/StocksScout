@@ -12,12 +12,14 @@ from typing import Any
 import pandas as pd
 
 from scout.common.contracts import BacktestRequest
-from scout.screener.engine import Recipe, select
+from scout.screener.engine import Recipe, select, spread_out
+from scout.screener.taxed import comparison
 
 CAVEATS = [
     "Survivorship bias: the test uses today's universe, so stocks that failed or left the index are missing. "
     "Real results would usually have been worse.",
-    "It assumes trades at the closing price that produced the signal, and leaves out taxes.",
+    "It assumes trades at the closing price that produced the signal. The monthly figures are before tax; "
+    "the part “After tax” shows what the tax takes.",
     "Trying many parameters and keeping the best one overstates what to expect. Hold back a period to check.",
 ]
 
@@ -25,14 +27,19 @@ CAVEATS = [
 def backtest(r: Recipe, frames: list[tuple[date, pd.DataFrame]], req: BacktestRequest) -> dict[str, Any]:
     periods: list[dict[str, Any]] = []
     previous: set[str] = set()
+    targets: list[list[str]] = []
+    average: list[float] = []
     for (day, now), (_, later) in zip(frames, frames[1:], strict=False):
         sel = select(r, now, min_turnover_cr=req.min_turnover_cr)
-        held = [x for x in sel.matched.index[: req.limit] if x in later.index]
+        held = [x for x in spread_out(sel.matched, r.per_sector).index[: req.limit] if x in later.index]
         eligible = sel.universe.index.intersection(later.index)
+        targets.append(held)
         if eligible.empty:
+            average.append(0.0)
             continue
         returns = (later.loc[eligible, "close"] / now.loc[eligible, "close"] - 1) * 100
         benchmark = float(returns.mean())
+        average.append(benchmark)
         if not held:
             previous = set()
             periods.append(
@@ -67,7 +74,26 @@ def backtest(r: Recipe, frames: list[tuple[date, pd.DataFrame]], req: BacktestRe
         "reading": reading(n, t),
         "caveats": CAVEATS,
         "periods": periods,
+        "after_tax": after_tax(frames, targets, average, req) if n else None,
     }
+
+
+def after_tax(
+    frames: list[tuple[date, pd.DataFrame]],
+    targets: list[list[str]],
+    average: list[float],
+    req: BacktestRequest,
+) -> dict[str, Any]:
+    ever = sorted({s for t in targets for s in t})
+    close = pd.DataFrame([f["close"].reindex(ever) for _, f in frames], index=range(len(frames)))
+    return comparison(
+        [d for d, _ in frames],
+        close,
+        targets,
+        average,
+        amount=req.amount,
+        cost=req.cost_pct_per_trade_side / 100,
+    )
 
 
 def reading(n: int, t: float | None) -> str:

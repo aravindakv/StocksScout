@@ -45,6 +45,13 @@
       <button type="button" id="add-part" class="quiet">+ Add strategy</button>
       <label id="need-row" hidden>A stock must match <select id="need"></select></label>
       <label>Least traded value, ₹ crore a day <input id="turnover" type="number" min="0" step="any" value="5"></label>
+      <details id="spread">
+        <summary>Sector and size</summary>
+        <div id="sizes" class="ticks" role="group" aria-label="Size of the company"></div>
+        <label>Most stocks from one sector <input id="per-sector" type="number" min="1" max="50" placeholder="no limit"></label>
+        <div id="sectors" class="ticks" role="group" aria-label="Sectors"></div>
+        <p class="note">Nothing ticked means all.</p>
+      </details>
       <fieldset>
         <legend>Extra criteria</legend>
         <div id="rules"></div>
@@ -72,7 +79,8 @@
   <section id="output" aria-live="polite"><p class="empty">Ask a question or run a screen. Results appear here.</p></section>
 </main>
 <dialog id="graph-box" aria-labelledby="graph-title">
-  <div class="graph-head"><h2 id="graph-title"></h2><button type="button" id="graph-close" class="quiet">Close</button></div>
+  <button type="button" id="graph-close" class="quiet back">← Back</button>
+  <h2 id="graph-title"></h2>
   <div id="graph-place"></div>
 </dialog>
 </body>

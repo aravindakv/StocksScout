@@ -18,7 +18,9 @@ import pandas as pd
 
 from scout.common.contracts import StockTestRequest
 from scout.common.rules import RuleError
+from scout.common.tax import in_words
 from scout.screener.engine import Recipe, select
+from scout.screener.taxed import follow_money
 
 HORIZONS = (1, 3, 6)  # months after the signal
 MAIN = 3  # the verdict looks at this one only: choosing the best of three afterwards would be cheating
@@ -27,7 +29,8 @@ LUCK_PCT = 5.0
 CAVEATS = [
     "Only month ends are looked at. A signal that came and went within a month is not seen.",
     "You choose the stock today, knowing that it survived. Companies that failed are not in your list.",
-    "It assumes trades at the closing price that produced the signal. Dividends and taxes are left out.",
+    "It assumes trades at the closing price that produced the signal. Dividends are left out, and only "
+    "the columns “after tax” include tax.",
     "The more strategies and stocks you try, the more likely it is that one looks good by luck. About one "
     "test in twenty does.",
 ]
@@ -85,6 +88,20 @@ def follow(close: np.ndarray, hit: np.ndarray, cost: float) -> dict[str, Any]:
         "hold_total_pct": round((hold[-1] - 1) * 100, 1),
         "rule_worst_fall_pct": worst_fall(rule),
         "hold_worst_fall_pct": worst_fall(hold),
+    }
+
+
+def after_tax(
+    days: Sequence[date], close: np.ndarray, hit: np.ndarray, amount: float, cost: float
+) -> dict[str, Any]:
+    """The same two ways, with capital gains tax. Each stock is taxed as if it were the only one."""
+    frame = pd.DataFrame({"x": close})
+    both = {
+        "rule": follow_money(days, frame, [["x"] if h else [] for h in hit], amount=amount, cost=cost),
+        "hold": follow_money(days, frame, [["x"]] * len(days), amount=amount, cost=cost),
+    }
+    return {f"{k}_after_tax_pct": v["total_pct"] for k, v in both.items()} | {
+        f"{k}_tax": v["tax"] for k, v in both.items()
     }
 
 
@@ -160,6 +177,13 @@ def stock_test(r: Recipe, frames: list[tuple[date, pd.DataFrame]], req: StockTes
                     hit.loc[span, s].to_numpy(),
                     req.cost_pct_per_trade_side / 100,
                 ),
+                **after_tax(
+                    [d for d, there in zip(days, span, strict=True) if there],
+                    close.loc[span, s].to_numpy(),
+                    hit.loc[span, s].to_numpy(),
+                    req.amount,
+                    req.cost_pct_per_trade_side / 100,
+                ),
             }
         )
         occasions += [
@@ -191,6 +215,8 @@ def stock_test(r: Recipe, frames: list[tuple[date, pd.DataFrame]], req: StockTes
         else [],
         "not_tested": skipped,
         "cost_pct": trade,
+        "amount": req.amount,
+        "tax_rules": in_words(),
         "caveats": CAVEATS,
     }
 

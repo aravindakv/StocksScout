@@ -310,8 +310,11 @@ from scout.common.contracts import (
     ResearchJob,
     ResearchRequest,
     ScreenRequest,
+    StockClass,
     StockTestRequest,
     Symbol,
+    TaxRequest,
+    Trade,
 )
 from scout.common.db import make_pool, ping
 from scout.common.resilience import ResilientClient
@@ -489,6 +492,11 @@ async def fields() -> Any:
     return await screener.request("GET", "/v1/fields")
 
 
+@api.get("/classes", dependencies=[needs(P.SCREENS_RUN)])
+async def classes() -> Any:
+    return await screener.request("GET", "/v1/classes")
+
+
 @api.post("/screens", dependencies=[needs(P.SCREENS_RUN)])
 async def screens(req: ScreenRequest) -> Any:
     return await screener.request(
@@ -614,6 +622,11 @@ async def suggest_allocation(req: AllocationRequest) -> Any:
     return await orders.request("POST", "/v1/allocations", json=req.model_dump(mode="json"), idempotent=True)
 
 
+@api.post("/tax", dependencies=[needs(P.ORDERS_PLAN)])
+async def tax_of_a_sale(req: TaxRequest) -> Any:
+    return await orders.request("POST", "/v1/tax", json=req.model_dump(mode="json"), idempotent=True)
+
+
 @api.post("/order-plans", status_code=201, dependencies=[needs(P.ORDERS_PLAN)])
 async def create_order_plan(
     req: PlanRequest, user: Person, idempotency_key: Annotated[IdempotencyKey, Header()]
@@ -672,6 +685,16 @@ ingest = APIRouter(prefix="/api/ingest", dependencies=[Depends(collector)])
 @ingest.put("/instruments")
 async def put_instruments(items: Annotated[list[Instrument], Body(max_length=3000)]) -> Any:
     return await market.request("PUT", "/v1/instruments", json=[i.model_dump() for i in items])
+
+
+@ingest.put("/classes")
+async def put_classes(items: Annotated[list[StockClass], Body(max_length=3000)]) -> Any:
+    return await market.request("PUT", "/v1/classes", json=[i.model_dump() for i in items])
+
+
+@ingest.put("/trades")
+async def put_trades(items: Annotated[list[Trade], Body(max_length=3000)]) -> Any:
+    return await market.request("PUT", "/v1/trades", json=[i.model_dump(mode="json") for i in items])
 
 
 @ingest.put("/candles")
@@ -799,6 +822,13 @@ Three files, without a framework or a build step.
       <button type="button" id="add-part" class="quiet">+ Add strategy</button>
       <label id="need-row" hidden>A stock must match <select id="need"></select></label>
       <label>Least traded value, ₹ crore a day <input id="turnover" type="number" min="0" step="any" value="5"></label>
+      <details id="spread">
+        <summary>Sector and size</summary>
+        <div id="sizes" class="ticks" role="group" aria-label="Size of the company"></div>
+        <label>Most stocks from one sector <input id="per-sector" type="number" min="1" max="50" placeholder="no limit"></label>
+        <div id="sectors" class="ticks" role="group" aria-label="Sectors"></div>
+        <p class="note">Nothing ticked means all.</p>
+      </details>
       <fieldset>
         <legend>Extra criteria</legend>
         <div id="rules"></div>
@@ -826,7 +856,8 @@ Three files, without a framework or a build step.
   <section id="output" aria-live="polite"><p class="empty">Ask a question or run a screen. Results appear here.</p></section>
 </main>
 <dialog id="graph-box" aria-labelledby="graph-title">
-  <div class="graph-head"><h2 id="graph-title"></h2><button type="button" id="graph-close" class="quiet">Close</button></div>
+  <button type="button" id="graph-close" class="quiet back">← Back</button>
+  <h2 id="graph-title"></h2>
   <div id="graph-place"></div>
 </dialog>
 </body>
@@ -927,7 +958,20 @@ td.left { white-space: normal; min-width: 13rem; font-size: .92rem; }
 /* end of graph */
 dialog { width: min(60rem, calc(100vw - 1.5rem)); max-height: calc(100vh - 1.5rem); padding: 1.1rem 1.4rem 1.4rem; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 dialog::backdrop { background: rgb(0 0 0 / .45); }
-.graph-head { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }
+.back { position: sticky; top: .6rem; z-index: 1; margin-bottom: .9rem; background: var(--panel) !important; }
+.ticks { margin: .6rem 0; }
+.ticks label { display: flex; align-items: center; gap: .5rem; margin: .3rem 0; color: var(--ink); }
+.ticks input { width: 1.1rem; height: 1.1rem; margin: 0; }
+td.kind { white-space: normal; min-width: 0; }
+td.kind + td.kind { white-space: nowrap; }
+.holdings td small { display: block; color: var(--soft); }
+.spread { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 0 2.5rem; margin: 1.5rem 0; }
+.bars { display: grid; grid-template-columns: minmax(7rem, 11rem) 1fr; gap: .3rem .8rem; margin: 0; font-size: .92rem; }
+.bars dd { display: flex; align-items: center; gap: .5rem; margin: 0; padding-right: 3.2rem; font-variant-numeric: tabular-nums; }
+.bars dd span { flex: none; height: .7rem; min-width: 2px; background: var(--accent); border-radius: 0 3px 3px 0; }
+.inline { display: flex; flex-wrap: wrap; align-items: end; gap: .8rem; margin: .4rem 0 1rem; }
+.inline label { margin: 0; }
+.inline input { max-width: 12rem; }
 .stock-name { padding: 0; border: 0; background: none; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .holdings td input[type=number] { width: 5.2rem; margin: 0; }
 .stop { display: flex; align-items: center; gap: .5rem; }
@@ -984,6 +1028,7 @@ async function api(method, path, body, headers = {}) {
 }
 
 function show(view) {
+  if (view === "login") forgetScreens(); // the next person must not be able to go back to them
   $("#login").hidden = view !== "login";
   $("#app").hidden = view !== "app";
   $("#logout").hidden = view !== "app";
@@ -992,11 +1037,58 @@ function show(view) {
 }
 
 const may = (permission) => me.permissions.includes(permission);
-const output = (...nodes) => {
-  $("#output").replaceChildren(...nodes.filter(Boolean));
-  $("#output").scrollIntoView({ block: "start" }); // the form can be longer than the window
+
+// ---------- screens and the way back ----------
+// Every screen is kept as it was left, with its ticks and numbers. The button of the browser works too.
+const screens = [{ nodes: [...$("#output").childNodes], y: 0 }];
+let current = 0, working = false;
+history.replaceState({ screen: 0 }, "");
+
+function draw() {
+  const back = current ? el("button", { type: "button", className: "quiet back", textContent: "← Back", onclick: () => history.back() }) : null;
+  $("#output").replaceChildren(...[back, ...screens[current].nodes].filter(Boolean));
   refreshLive();
-};
+}
+
+/** A new screen. */
+function output(...nodes) {
+  if (!working) screens[current].y = scrollY;
+  working = false;
+  screens.length = ++current;
+  screens.push({ nodes: nodes.filter(Boolean), y: 0 });
+  history.pushState({ screen: current }, "");
+  draw();
+  $("#output").scrollIntoView({ block: "start" }); // the form can be longer than the window
+}
+
+/** Shows new content on the same screen. */
+function redraw(...nodes) { screens[current].nodes = nodes.filter(Boolean); draw(); }
+
+/** What is seen while the work runs. It is not a screen of its own, so nobody comes back to it. */
+function progress(...nodes) {
+  if (!working) screens[current].y = scrollY;
+  working = true;
+  $("#output").replaceChildren(...nodes);
+  $("#output").scrollIntoView({ block: "start" });
+}
+
+function forgetScreens() {
+  screens.length = 1; current = 0;
+  if ($("#graph-box").open) $("#graph-box").close();
+  history.replaceState({ screen: 0 }, "");
+  draw();
+}
+
+addEventListener("popstate", (e) => {
+  if ($("#graph-box").open && !e.state?.graph) $("#graph-box").close();
+  const wanted = screens[e.state?.screen] ? e.state.screen : 0;
+  if (wanted === current && !working) return;
+  if (!working) screens[current].y = scrollY;
+  working = false;
+  current = wanted;
+  draw();
+  scrollTo(0, screens[current].y);
+});
 const fail = (e) => output(el("p", { className: "error", role: "alert", textContent: e.message }));
 const number = (v) => (v == null ? "–" : v.toLocaleString("en-IN", { maximumFractionDigits: 2 }));
 
@@ -1013,7 +1105,23 @@ async function load(selected) {
   $("#parts").replaceChildren();
   addPart(selected);
   show("app");
+  await loadClasses();
 }
+
+/** The sectors and sizes to choose from. Without them the page works as before. */
+async function loadClasses() {
+  let found = { sector: {}, size: {} };
+  try { found = await api("GET", "/classes"); } catch { /* no prices yet */ }
+  const ticks = (place, counts, order) => {
+    const before = ticked(place);
+    $(place).replaceChildren(...order.map((name) => el("label", {}, el("input", { type: "checkbox", value: name, checked: before.includes(name) }), ` ${name} (${counts[name]})`)));
+  };
+  ticks("#sizes", found.size, ["Large", "Mid", "Small"].filter((s) => found.size[s]));
+  ticks("#sectors", found.sector, Object.keys(found.sector));
+  if (!$("#sizes").children.length) $("#sizes").replaceChildren(el("p", { className: "note", textContent: "Large, mid or small is not known yet. Run scripts/download.sh sizes." }));
+  if (!$("#sectors").children.length) $("#sectors").replaceChildren(el("p", { className: "note", textContent: "The sectors are not known yet. They come from the column Industry in data/universe.csv." }));
+}
+const ticked = (place) => [...document.querySelectorAll(`${place} input:checked`)].map((i) => i.value);
 
 const byId = (id) => strategies.find((s) => s.id === id);
 const parts = () => [...document.querySelectorAll(".part")];
@@ -1080,7 +1188,9 @@ function readForm() {
   }));
   const extra_rules = [...document.querySelectorAll(".rule")].map((r) => ({
     field: r.children[0].value, op: r.children[1].value, value: Number(r.children[2].value) }));
-  const form = { ...first, more, extra_rules, min_turnover_cr: Number($("#turnover").value), limit: Number($("#limit").value) };
+  const form = { ...first, more, extra_rules, min_turnover_cr: Number($("#turnover").value), limit: Number($("#limit").value),
+    sectors: ticked("#sectors"), sizes: ticked("#sizes") };
+  if ($("#per-sector").value) form.per_sector = Number($("#per-sector").value);
   if (more.length) form.need = Number($("#need").value); // a saved combination alone keeps its own number
   return form;
 }
@@ -1088,12 +1198,25 @@ function readForm() {
 // ---------- results ----------
 const label = (field) => ({ fit: "Fit, 0 to 100", strategies_matched: "Strategies matched" }[field] ?? field.replaceAll("_", " "));
 
+/** What a company does and how large it is, in one line. */
+const kind = (r) => [r.sector, r.size ? `${r.size} cap` : ""].filter(Boolean).join(", ");
+
+/** "Healthcare 4, Power 2": how the stocks of a list are spread. */
+function counts(rows, key) {
+  const n = {};
+  for (const r of rows) n[r[key] || "not known"] = (n[r[key] || "not known"] ?? 0) + 1;
+  return Object.entries(n).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(", ");
+}
+const spreadNote = (rows) => (rows.some((r) => r.sector || r.size)
+  ? el("p", { className: "note", textContent: `Spread of these ${rows.length}: ${counts(rows, "sector")}. By size: ${counts(rows, "size")}.` }) : null);
+
 function heading(result) {
   $("#as-of").textContent = `Prices as of ${result.as_of}`;
   const several = result.parts.length > 1;
   return el("div", {},
     el("h2", { textContent: result.strategy_name }),
     el("p", { className: "note", textContent: `${result.matched} of ${result.universe_size} stocks matched. Sorted by ${label(result.rank_by)}, ${result.descending ? "highest" : "lowest"} first.` }),
+    spreadNote(result.rows),
     several ? el("p", { className: "note", textContent: result.parts.map((p) => `${p.name}: ${p.matched}`).join(" · ") }) : null,
     ...result.notes.map((n) => el("p", { className: "warn", textContent: n })),
     result.stale ? el("p", { className: "warn", textContent: "Market data is unavailable right now. These figures come from the last copy." }) : null);
@@ -1107,11 +1230,11 @@ function table(result, asked) {
   const rows = result.rows.map((r) => {
     const box = el("input", { type: "checkbox", ariaLabel: `Choose ${r.symbol}` });
     boxes.push([box, r]);
-    return el("tr", {}, tick ? el("td", {}, box) : null, el("td", { textContent: r.rank }), el("td", {}, stock(r.symbol, r.name)), liveCell(r.symbol),
+    return el("tr", {}, tick ? el("td", {}, box) : null, el("td", { textContent: r.rank }), el("td", {}, stock(r.symbol, r.name)), el("td", { className: "left kind", textContent: r.sector || "–" }), el("td", { className: "left kind", textContent: r.size || "–" }), liveCell(r.symbol),
       several ? el("td", { className: "left", textContent: r.matched_by.map((id) => names[id]).join(", ") }) : null,
       ...columns.map((c) => el("td", { textContent: number(r.metrics[c]) })));
   });
-  const heads = [...(tick ? [el("th", { textContent: "" })] : []), ...["#", "Stock"].map((t) => el("th", { textContent: t })), el("th", { className: "live", hidden: true, textContent: "Now, today" }), ...(several ? [el("th", { className: "left", textContent: "Matched by" })] : []),
+  const heads = [...(tick ? [el("th", { textContent: "" })] : []), ...["#", "Stock"].map((t) => el("th", { textContent: t })), ...["Sector", "Size"].map((t) => el("th", { className: "left", textContent: t })), el("th", { className: "live", hidden: true, textContent: "Now, today" }), ...(several ? [el("th", { className: "left", textContent: "Matched by" })] : []),
     ...columns.map((c) => el("th", { textContent: label(c), title: fields[c] ?? "" }))];
   const view = el("div", {}, el("div", { className: "scroll" }, el("table", { className: tick ? "pick" : "" }, el("thead", {}, el("tr", {}, ...heads)), el("tbody", {}, ...rows))));
   const ticked = () => boxes.filter(([b]) => b.checked).map(([, r]) => r);
@@ -1128,7 +1251,7 @@ function table(result, asked) {
 // ---------- testing chosen stocks on the past ----------
 /** The settings of a screen as a test of chosen stocks. How to sort and how many to show do not matter for it. */
 const testStocks = (asked, symbols) => {
-  const { rank_by, limit, ...settings } = asked;
+  const { rank_by, limit, sectors, sizes, per_sector, ...settings } = asked;
   return api("POST", "/backtests/stocks", { ...settings, symbols });
 };
 
@@ -1163,9 +1286,9 @@ function stockTestView(t) {
     grid(["After", "Matches", "Separate occasions", "Return after a match", "Usual return", "Average of all stocks, same months", "Ended with a gain", "Luck check"],
       t.horizons.map((h) => [months(h.months), h.matches, h.separate, signed(h.average_pct), signed(h.usual_pct), signed(h.market_pct), h.gained_pct == null ? null : `${h.gained_pct}%`, h.luck_pct == null ? null : `${number(h.luck_pct)}%`])),
     el("h3", { textContent: "In the stock only while it matched, or all the time" }),
-    grid(["Stock", "Months invested", "Return by the rule", "Return if held", "Worst fall by the rule", "Worst fall if held", `Matches`, `${months(t.main_months)} after a match`, `Usual ${months(t.main_months)}`],
-      t.stocks.map((s) => [stock(s.symbol, s.name), `${s.months_invested} of ${s.months_tested}`, signed(s.rule_total_pct), signed(s.hold_total_pct), signed(s.rule_worst_fall_pct), signed(s.hold_worst_fall_pct), s.matches, signed(s.average_pct), signed(s.usual_pct)])),
-    el("p", { className: "note", textContent: `Decided once a month, from ${t.first} to ${t.last}. Costs of ${number(t.cost_pct)}% for buying and selling are taken off. Money that is not in the stock earns nothing here.` }),
+    grid(["Stock", "Months invested", "Return by the rule", "The same after tax", "Return if held", "The same after tax", "Worst fall by the rule", "Worst fall if held", `Matches`, `${months(t.main_months)} after a match`, `Usual ${months(t.main_months)}`],
+      t.stocks.map((s) => [stock(s.symbol, s.name), `${s.months_invested} of ${s.months_tested}`, signed(s.rule_total_pct), signed(s.rule_after_tax_pct), signed(s.hold_total_pct), signed(s.hold_after_tax_pct), signed(s.rule_worst_fall_pct), signed(s.hold_worst_fall_pct), s.matches, signed(s.average_pct), signed(s.usual_pct)])),
+    el("p", { className: "note", textContent: `Decided once a month, from ${t.first} to ${t.last}. Costs of ${number(t.cost_pct)}% for buying and selling are taken off. Money that is not in the stock earns nothing here. Tax: ${t.tax_rules}, for ₹${number(t.amount)} in each stock, sold on the last day.` }),
     t.occasions.length ? el("details", {}, el("summary", { textContent: `All ${t.occasions.length} matches` }),
       grid(["Date", "Stock", "Price", "1 month later", "3 months later", "6 months later"], t.occasions.map((o) => [o.date, o.symbol, `₹${number(o.price)}`, ...["1", "3", "6"].map((h) => signed(o.after[h]))]))) : null,
     el("ul", {}, ...t.caveats.map((c) => el("li", { className: "note", textContent: c }))),
@@ -1188,7 +1311,10 @@ function openGraph(symbol) {
     return d;
   };
   $("#graph-title").textContent = symbol;
-  if (!$("#graph-box").open) $("#graph-box").showModal(); // first, because a hidden graph has no width
+  if (!$("#graph-box").open) {
+    history.pushState({ screen: current, graph: true }, "");
+    $("#graph-box").showModal(); // first, because a hidden graph has no width
+  }
   $("#graph-place").replaceChildren(graph({ load, range: "1y", label: `Price of ${symbol}` }));
 }
 
@@ -1272,11 +1398,11 @@ function adviceView(a, title) {
     boxes.push([box, r]);
     return el("article", { className: "stock" },
       el("h3", {}, r.held ? null : box, stock(r.symbol, r.name), `: ${r.suggestion}`),
-      el("p", { className: "note", textContent: `${r.name}, ₹${number(r.price)}${r.live ? " now" : ` on ${a.as_of}`}. Balance of the rules: ${r.score} on a scale from −100 to 100.` }), reasons(r));
+      el("p", { className: "note", textContent: `${r.name}${kind(r) ? ` (${kind(r)})` : ""}, ₹${number(r.price)}${r.live ? " now" : ` on ${a.as_of}`}. Balance of the rules: ${r.score} on a scale from −100 to 100.` }), reasons(r));
   });
   const test = el("button", { type: "button", className: "quiet", textContent: "Check these rules on the past" });
   test.onclick = () => busy(test, async () => output(...backtestView(await api("POST", "/advice/backtest"))));
-  return [el("h2", { textContent: title }), ...a.notes.map((n) => el("p", { className: "warn", textContent: n })), el("p", {}, test),
+  return [el("h2", { textContent: title }), ...a.notes.map((n) => el("p", { className: "warn", textContent: n })), spreadNote(a.rows), el("p", {}, test),
     ...(articles.length ? articles : [el("p", { className: "empty", textContent: "No stock to judge." })]),
     articles.length ? testTicked(() => boxes.filter(([b]) => b.checked).map(([, r]) => r), testRules, "Tick stocks to see how the price rules behind these suggestions worked on them in the past. Accounts and headlines cannot be tested.") : null,
     articles.length ? allocationForm(() => boxes.filter(([b]) => b.checked).map(([, r]) => ({ symbol: r.symbol, metrics: {} })), false) : null].filter(Boolean);
@@ -1304,19 +1430,61 @@ function holdingsView(a) {
     });
     return button;
   };
+  const taxCell = Object.fromEntries(a.rows.map((r) => [r.symbol, el("td", { textContent: "…" })])), taxOfSale = el("div", { className: "tax" });
+  const wish = () => lines.filter((l) => Number(l.sell.value) > 0).map((l) => ({ symbol: l.r.symbol, quantity: Number(l.sell.value) }));
+  api("POST", "/tax", { lines: a.rows.filter((r) => r.held.quantity > 0).map((r) => ({ symbol: r.symbol, quantity: r.held.quantity })) }).then((t) => {
+    for (const x of t.lines) taxCell[x.symbol].textContent = taxRange(x);
+  }).catch(() => { for (const c of Object.values(taxCell)) c.textContent = "–"; });
+  const askTax = el("button", { type: "button", className: "quiet", textContent: "Tax of this sale" });
+  askTax.onclick = () => busy(askTax, async () => {
+    try {
+      if (!wish().length) throw new Error("Enter the number of shares to sell.");
+      taxOfSale.replaceChildren(...taxView(await api("POST", "/tax", { lines: wish() })));
+    } catch (x) { taxOfSale.replaceChildren(el("p", { className: "error", role: "alert", textContent: x.message })); }
+  });
   return [el("h2", { textContent: "Holdings" }), ...a.notes.map((n) => el("p", { className: "warn", textContent: n })),
     el("div", { className: "scroll" }, el("table", { className: "text holdings" },
-      el("thead", {}, el("tr", {}, ...["Stock", "Shares", "Paid", "Price", "Gain", "Of all", "Suggestion", "Sell shares", "Stop-loss, % below"].map((t) => el("th", { textContent: t })))),
-      el("tbody", {}, ...lines.map(({ r, sell, stop, distance }) => el("tr", {}, el("td", {}, stock(r.symbol, r.name)), el("td", { textContent: number(r.held.quantity) }),
-        el("td", { textContent: `₹${number(r.held.average_price)}` }), el("td", { textContent: `₹${number(r.price)}` }), el("td", { textContent: signed(r.held.gain_pct) }),
+      el("thead", {}, el("tr", {}, ...["Stock", "Shares", "Paid", "Price", "Gain", "Tax if sold now", "Of all", "Suggestion", "Sell shares", "Stop-loss, % below"].map((t) => el("th", { textContent: t })))),
+      el("tbody", {}, ...lines.map(({ r, sell, stop, distance }) => el("tr", {}, el("td", {}, stock(r.symbol, r.name), kind(r) ? el("small", { textContent: kind(r) }) : null), el("td", { textContent: number(r.held.quantity) }),
+        el("td", { textContent: `₹${number(r.held.average_price)}` }), el("td", { textContent: `₹${number(r.price)}` }), el("td", { textContent: signed(r.held.gain_pct) }), taxCell[r.symbol],
         el("td", { textContent: `${number(r.held.share_pct)}%` }), el("td", { textContent: r.suggestion }), el("td", {}, sell), el("td", {}, el("span", { className: "stop" }, stop, distance))))))),
     el("div", { className: "actions" },
-      send("sell", "Send sale to order desk", () => lines.filter((l) => Number(l.sell.value) > 0).map((l) => ({ symbol: l.r.symbol, quantity: Number(l.sell.value) }))),
+      askTax, send("sell", "Send sale to order desk", wish),
       send("stop", "Send stop-losses to order desk", () => lines.filter((l) => l.stop.checked).map((l) => ({ symbol: l.r.symbol, quantity: Math.floor(l.r.held.quantity), stop_pct: Number(l.distance.value) })))),
-    error,
+    error, taxOfSale, ...whereTheMoneyIs(a.rows),
     testTicked(() => a.rows.slice(0, 20), testRules, a.rows.length > 20 ? "Tests the price rules on the first 20 of your holdings." : "Tests the price rules behind these suggestions on all your holdings.", "Test my holdings on the past"),
     el("p", { className: "note", textContent: "Nothing is sold yet. The order desk on your computer shows the plan again and asks you to confirm. The proposed stop-loss distance is three average daily ranges, between 5% and 20%." }),
     el("h2", { textContent: "Why" }), ...a.rows.map((r) => el("article", { className: "stock" }, el("h3", {}, stock(r.symbol, r.name), `: ${r.suggestion}`), reasons(r)))];
+}
+
+/** "₹4,210", or both cases if the day of the purchase is not known. */
+const taxRange = (x) => (x.tax_if_long == null || x.tax_if_long === x.tax ? `₹${number(x.tax)}` : `₹${number(x.tax_if_long)} to ₹${number(x.tax)}`);
+
+function taxView(t) {
+  const unknown = t.lines.filter((x) => !x.dates_known), saved = t.tax < 0;
+  const day = (d) => new Date(d).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+  return [
+    el("h3", { textContent: "Capital gains tax of this sale" }),
+    el("p", {}, el("strong", { textContent: saved ? `This sale would lower your tax for ${t.year} by about ₹${number(-t.tax)}.` : `About ${taxRange(t)} for ${t.year}, on a gain of ₹${number(t.gain)}.` })),
+    grid(["Stock", "Shares", "Gain", "Bought within 12 months", "Tax", "If you wait"], t.lines.map((x) => [stock(x.symbol), number(x.quantity), `₹${number(x.gain)}`,
+      x.dates_known ? number(x.short_quantity) : "not known", taxRange(x), x.wait ? `₹${number(x.wait.saves)} less from ${day(x.wait.until)}, at the same price` : "–"])),
+    unknown.length ? el("p", { className: "warn", textContent: `The day of the purchase is not known for ${unknown.map((x) => x.symbol).join(", ")}: the lower amount is for shares held longer than 12 months, the higher one for the others. ${t.trades_known ? "The imported trades do not add up to these holdings. Import all years; after a split or bonus they cannot match." : "Import your tradebook: scripts/import.sh trades FILE.csv."}` }) : null,
+    el("p", { className: "note", textContent: `Rules: ${t.rules}. Gains made in ${t.year} so far, from your imported trades: ₹${number(t.made_this_year.short)} short-term, ₹${number(t.made_this_year.long)} long-term. Losses from earlier years are not known here. An estimate, not tax advice.` }),
+  ].filter(Boolean);
+}
+
+/** How the value of the holdings is spread over sectors and sizes. */
+function whereTheMoneyIs(rows) {
+  if (!rows.some((r) => r.sector || r.size)) return [];
+  const bars = (title, key) => {
+    const sum = {};
+    for (const r of rows) sum[r[key] || "not known"] = (sum[r[key] || "not known"] ?? 0) + r.held.share_pct;
+    return el("div", {}, el("h3", { textContent: title }), el("dl", { className: "bars" }, ...Object.entries(sum).sort((a, b) => b[1] - a[1]).flatMap(([name, v]) => {
+      const bar = el("span"); bar.style.width = `${Math.min(v, 100)}%`;
+      return [el("dt", { textContent: name }), el("dd", {}, bar, `${number(v)}%`)];
+    })));
+  };
+  return [el("div", { className: "row spread" }, bars("Your money by sector", "sector"), bars("Your money by size", "size"))];
 }
 
 // ---------- allocation and order plans ----------
@@ -1324,11 +1492,12 @@ function allocationForm(chosen, several) {
   const amount = el("input", { type: "number", min: 1, step: "any", required: true, placeholder: "50000" });
   const method = el("select", {}, new Option("the same amount for each", "equal"), new Option("more for calmer stocks", "calm"), ...(several ? [new Option("more for a better fit", "fit")] : []));
   const share = el("input", { type: "number", min: 1, max: 100, value: 25, required: true });
+  const sector = el("input", { type: "number", min: 1, max: 100, value: 40, required: true });
   const buffer = el("input", { type: "number", min: 0, max: 5, step: 0.1, value: 0.5, required: true });
   const result = el("div");
   const form = el("form", { className: "allocate" }, el("h2", { textContent: "Prepare orders" }),
     el("p", { className: "note", textContent: "Tick stocks in the table, then divide an amount over them. This is arithmetic by the rule you choose." }),
-    el("div", { className: "row" }, el("label", {}, "Amount, ₹ ", amount), el("label", {}, "Divide by ", method), el("label", {}, "Most for one stock, % ", share), el("label", {}, "Limit above the price, % ", buffer)),
+    el("div", { className: "row" }, el("label", {}, "Amount, ₹ ", amount), el("label", {}, "Divide by ", method), el("label", {}, "Most for one stock, % ", share), el("label", {}, "Most for one sector, % ", sector), el("label", {}, "Limit above the price, % ", buffer)),
     el("button", { textContent: "Suggest allocation" }), result);
   form.onsubmit = (e) => {
     e.preventDefault();
@@ -1337,7 +1506,7 @@ function allocationForm(chosen, several) {
       try {
         if (!chosen().length) throw new Error("Tick at least one stock in the table first.");
         const a = await api("POST", "/allocations", { picks: chosen().map((r) => ({ symbol: r.symbol, fit: r.metrics.fit ?? null })),
-          amount: Number(amount.value), method: method.value, max_share_pct: Number(share.value), price_buffer_pct: Number(buffer.value) });
+          amount: Number(amount.value), method: method.value, max_share_pct: Number(share.value), max_sector_pct: Number(sector.value), price_buffer_pct: Number(buffer.value) });
         result.replaceChildren(allocationView(a, Number(buffer.value)));
       } catch (x) { result.replaceChildren(el("p", { className: "error", role: "alert", textContent: x.message })); }
     });
@@ -1367,8 +1536,8 @@ function allocationView(a, buffer) {
   });
   update();
   return el("div", {},
-    el("div", { className: "scroll" }, el("table", { className: "text" }, el("thead", {}, el("tr", {}, ...["Stock", "Price", "Limit price", "Shares", "At most", "Note"].map((t) => el("th", { textContent: t })))),
-      el("tbody", {}, ...inputs.map(([i, l], n) => el("tr", {}, el("td", {}, stock(l.symbol, l.name)), el("td", { textContent: `₹${number(l.last_close)}` }),
+    el("div", { className: "scroll" }, el("table", { className: "text" }, el("thead", {}, el("tr", {}, ...["Stock", "Sector, size", "Price", "Limit price", "Shares", "At most", "Note"].map((t) => el("th", { textContent: t })))),
+      el("tbody", {}, ...inputs.map(([i, l], n) => el("tr", {}, el("td", {}, stock(l.symbol, l.name)), el("td", { textContent: kind(l) || "–" }), el("td", { textContent: `₹${number(l.last_close)}` }),
         el("td", { textContent: `₹${number(l.limit_price)}` }), el("td", {}, i), values[n], el("td", { className: "note", textContent: l.note })))))),
     total, ...a.notes.map((n) => el("p", { className: "warn", textContent: n })), send,
     el("p", { className: "note", textContent: "Nothing is ordered yet. The order desk on your computer shows the plan again and asks you to confirm." }), error);
@@ -1377,7 +1546,7 @@ function allocationView(a, buffer) {
 function ordersView(plans, fresh) {
   const views = plans.map((p) => {
     const cancel = el("button", { className: "quiet", textContent: "Cancel plan" });
-    cancel.onclick = () => busy(cancel, async () => { await api("POST", `/order-plans/${p.id}/cancel`); output(...ordersView(await api("GET", "/order-plans"))); });
+    cancel.onclick = () => busy(cancel, async () => { await api("POST", `/order-plans/${p.id}/cancel`); redraw(...ordersView(await api("GET", "/order-plans"))); });
     return el("article", { className: "stock" },
       el("h3", { textContent: `${new Date(p.created_at).toLocaleString("en-IN")}: ${{ waiting: "waiting for the order desk", claimed: "used", cancelled: "cancelled", expired: "expired" }[p.status]}` }),
       el("p", { className: "note", textContent: { buy: `Buy for at most ₹${number(p.total)}`, sell: `Sell for at least ₹${number(p.total)}`, stop: "Stop-losses" }[p.kind] + `, prices of ${p.as_of}` }),
@@ -1390,13 +1559,36 @@ function ordersView(plans, fresh) {
     ...(views.length ? views : [el("p", { className: "empty", textContent: "No plans yet. Tick stocks in a result to buy, or open Holdings to sell." })])];
 }
 
-function backtestView(b) {
+/** The strategy before and after tax. `again` runs the test with another amount, because ₹1.25 lakh are free. */
+function afterTaxView(b, again) {
+  const t = b.after_tax;
+  if (!t) return [];
+  const row = (name, x) => [name, `₹${number(x.before.value)}`, signed(x.before.yearly_pct), `₹${number(x.after.value)}`, signed(x.after.yearly_pct)];
+  const amount = el("input", { type: "number", min: 1000, step: "any", required: true, value: t.amount });
+  const form = again && el("form", { className: "inline" }, el("label", {}, "Amount at the start, ₹ ", amount), el("button", { className: "quiet", textContent: "Calculate again" }));
+  if (form) form.onsubmit = (e) => { e.preventDefault(); busy(e.submitter, async () => redraw(...backtestView(await again(Number(amount.value)), again))); };
+  const behind = t.after.yearly_pct < t.held.after.yearly_pct;
+  return [
+    el("h3", { textContent: "After tax" }),
+    el("p", {}, el("strong", { textContent: `₹${number(t.amount)} became ₹${number(t.after.value)} after ₹${number(t.tax)} of capital gains tax. ${behind ? "Simply holding the average stock left more." : "That is more than the average stock left."}` })),
+    grid(["", "Before tax", "A year", "After tax", "A year"], [row("This strategy", t), row("The average stock, held all the time", t.held)]),
+    t.sold_short_pct == null ? null : el("p", { textContent: `${number(t.sold_short_pct)}% of what was sold had been held for 12 months or less, so it was taxed at the higher rate.` }),
+    form,
+    t.years.length ? el("details", {}, el("summary", { textContent: "Gains and tax of each financial year" }),
+      grid(["Year", "Short-term gains", "Long-term gains", "Tax"], t.years.map((y) => [y.year, `₹${number(y.short)}`, `₹${number(y.long)}`, `₹${number(y.tax)}`]))) : null,
+    el("p", { className: "note", textContent: `Rules: ${t.rules}. Today's rates are used for all years. Losses reduce later gains. On the last day everything is sold.` }),
+  ].filter(Boolean);
+}
+
+function backtestView(b, again) {
   const pct = (v) => (v == null ? "–" : `${v > 0 ? "+" : ""}${number(v)}%`);
   return [
     el("h2", { textContent: `Backtest: ${b.strategy_name}` }),
     el("p", {}, el("strong", { textContent: b.reading })),
     el("p", { textContent: `Over ${b.months} months, the screen found stocks in ${b.months_with_picks}. Its picks returned ${pct(b.average_monthly_excess_pct)} a month against the universe after costs, and were ahead in ${b.months_ahead_pct ?? "–"}% of those months (t = ${b.t_statistic ?? "–"}).` }),
+    ...afterTaxView(b, again),
     el("ul", {}, ...b.caveats.map((c) => el("li", { className: "note", textContent: c }))),
+    el("h3", { textContent: "Month by month, before tax" }),
     el("div", { className: "scroll" }, el("table", {},
       el("thead", {}, el("tr", {}, ...["Bought on", "Picks", "Picks return", "Universe return"].map((t) => el("th", { textContent: t })))),
       el("tbody", {}, ...b.periods.toReversed().map((p) => el("tr", {},
@@ -1416,6 +1608,7 @@ function answerView(job) {
     a.extra_conditions.length ? el("p", { className: "note", textContent: "Extra criteria: " + a.extra_conditions.map((c) => `${c.field} ${c.op} ${c.other ?? c.value ?? `${c.low} and ${c.high}`}`).join(", ") }) : null,
     ...a.stocks.map((s) => el("article", { className: "stock" },
       el("h3", {}, `${s.rank}. `, stock(s.symbol), " ", s.already_held ? el("span", { className: "held", textContent: "already in your holdings" }) : null),
+      kind(s) ? el("p", { className: "note", textContent: kind(s) }) : null,
       s.suggestion ? el("p", {}, el("strong", { textContent: s.suggestion.suggestion }), ` (${s.suggestion.score} on a scale from −100 to 100)`) : null,
       el("p", { textContent: s.why_listed }),
       el("p", { className: "risk", textContent: s.watch_out }))),
@@ -1495,8 +1688,9 @@ $("#screen").onsubmit = (e) => {
 };
 $("#backtest").onclick = (e) => busy(e.target, async () => {
   if (!$("#screen").reportValidity()) return;
-  output(el("p", { className: "empty", textContent: "Testing the screen on every past month…" }));
-  output(...backtestView(await api("POST", "/backtests", readForm())));
+  const form = readForm(), run = (amount) => api("POST", "/backtests", { ...form, amount });
+  progress(el("p", { className: "empty", textContent: "Testing the screen on every past month…" }));
+  output(...backtestView(await run(500_000), run));
 });
 const oneStock = () => {
   const symbol = $("#one-stock").value.trim().toUpperCase();
@@ -1506,11 +1700,11 @@ const oneStock = () => {
 $("#graph-one").onclick = (e) => busy(e.target, async () => openGraph(oneStock()));
 $("#graph-close").onclick = () => $("#graph-box").close();
 $("#graph-box").onclick = (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); }; // a click beside it
-$("#graph-box").onclose = () => $("#graph-place").replaceChildren();
+$("#graph-box").onclose = () => { $("#graph-place").replaceChildren(); if (history.state?.graph) history.back(); };
 $("#test-one").onclick = (e) => busy(e.target, async () => {
   const symbol = oneStock();
   if (!$("#screen").reportValidity()) return;
-  output(el("p", { className: "empty", textContent: `Testing these settings on every past month of ${symbol}…` }));
+  progress(el("p", { className: "empty", textContent: `Testing these settings on every past month of ${symbol}…` }));
   output(...stockTestView(await testStocks(readForm(), [symbol])));
 });
 $("#one-stock").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#graph-one").click(); } };
@@ -1537,7 +1731,7 @@ $("#ask").onsubmit = (e) => {
   e.preventDefault();
   busy(e.submitter, async () => {
     const { job_id } = await sendQuestion($("#question").value);
-    const job = await finished(job_id, (now) => output(el("p", { className: "empty", textContent: "The agents are working…" }), trail(now)));
+    const job = await finished(job_id, (now) => progress(el("p", { className: "empty", textContent: "The agents are working…" }), trail(now)));
     output(...answerView(job), el("h2", { textContent: "Agent messages" }), trail(job));
   });
 };
@@ -1545,6 +1739,10 @@ $("#ask").onsubmit = (e) => {
 load().catch(() => show("login"));
 ```
 
+
+### Back
+
+Every result has a **← Back** button that stays in view while you scroll. The browser's own back button and the back gesture of a phone do the same. The screen before comes back as you left it, with its ticks and numbers. Back closes a graph first. After signing out, nothing can be brought back.
 
 ### Graphs
 
@@ -2124,6 +2322,8 @@ def test_invented_minutes_fit_the_invented_days():
 | `POST /api/advice`, `POST /api/advice/backtest` | Suggestions, and a test of their price rules on the past; admin only |
 | `POST /api/advice/backtest/stocks` | The same test on chosen stocks; admin only |
 | `POST /api/advice/explain` | One suggestion in plain words, as a job like a question; admin only |
+| `GET /api/classes` | Sectors and sizes of your stocks, with their number |
+| `POST /api/tax` | Capital gains tax of a sale that you consider, admin only |
 | `POST /api/allocations` | Suggest how to divide an amount, admin only |
 | `POST /api/order-plans`, `GET /api/order-plans`, `POST /api/order-plans/{id}/cancel` | Plans to buy, sell or set stop-losses, admin only |
 | `/api/ingest/…` | For the collector |
@@ -2223,6 +2423,8 @@ EXPECTED = {
     "GET /api/system": P.SYSTEM_READ,
     "GET /api/quotes": P.SCREENS_RUN,
     "GET /api/chart/{symbol}": P.SCREENS_RUN,
+    "GET /api/classes": P.SCREENS_RUN,
+    "POST /api/tax": P.ORDERS_PLAN,
     "POST /api/advice": P.ADVICE_READ,
     "POST /api/advice/explain": P.ADVICE_READ,
     "POST /api/advice/backtest": P.ADVICE_READ,

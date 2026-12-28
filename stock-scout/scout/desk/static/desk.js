@@ -43,6 +43,10 @@ async function load() {
     el("p", { className: "soft", textContent: `Your limits: buy ${rupees(limits.order)} per order and ${rupees(limits.day)} a day; sell ${rupees(limits.sell_order)} per order and ${rupees(limits.sell_day)} a day.` }));
 }
 
+/** Closes the review. Nothing was sent, or it is already in the list of orders below. */
+const back = () => el("button", { type: "button", className: "quiet back", textContent: "← Back to the plans",
+  onclick: () => { $("#review").hidden = true; $("#review").replaceChildren(); say(""); scrollTo(0, 0); } });
+
 async function review(id) {
   const r = await api("GET", `/plans/${id}`);
   const boxes = [], kind = KIND[r.kind], stop = r.kind === "stop";
@@ -74,12 +78,12 @@ async function review(id) {
   go.onclick = () => busy(go, async () => {
     typed.disabled = true;
     const done = await api("POST", `/plans/${id}/place`, { lines: chosen().map((x) => x.line), digest: r.digest, typed: typed.value });
-    $("#review").replaceChildren(el("h2", { textContent: r.live ? "Sent" : "Test result" }),
+    $("#review").replaceChildren(back(), el("h2", { textContent: r.live ? "Sent" : "Test result" }),
       table(["Stock", "State", "Order number", ""], done.map((d) => el("tr", {}, ...[d.symbol, d.state, d.order_id ?? "–", d.message].map((t) => el("td", { textContent: t }))))));
     await load(); if (r.live) await journal();
   });
   const time = r.variety === "amo" ? "After-market orders: they go to the exchange at the next opening." : r.variety === "regular" ? "Orders go to the exchange at once." : "";
-  $("#review").replaceChildren(el("h2", { textContent: `Review: ${kind.name}` }),
+  $("#review").replaceChildren(back(), el("h2", { textContent: `Review: ${kind.name}` }),
     r.blocked ? el("p", { className: "bad", textContent: r.blocked }) : el("p", { textContent: `${kind.text} ${time}` }),
     table(["", "Stock", "Shares", ...(stop ? ["Trigger"] : []), "Limit", "Price now", kind.most, "Note"], rows), summary, el("div", { id: "confirm" }, hint, typed, go));
   $("#review").hidden = false;

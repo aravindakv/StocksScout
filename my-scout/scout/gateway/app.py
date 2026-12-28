@@ -51,8 +51,11 @@ from scout.common.contracts import (
     ResearchJob,
     ResearchRequest,
     ScreenRequest,
+    StockClass,
     StockTestRequest,
     Symbol,
+    TaxRequest,
+    Trade,
 )
 from scout.common.db import make_pool, ping
 from scout.common.resilience import ResilientClient
@@ -230,6 +233,11 @@ async def fields() -> Any:
     return await screener.request("GET", "/v1/fields")
 
 
+@api.get("/classes", dependencies=[needs(P.SCREENS_RUN)])
+async def classes() -> Any:
+    return await screener.request("GET", "/v1/classes")
+
+
 @api.post("/screens", dependencies=[needs(P.SCREENS_RUN)])
 async def screens(req: ScreenRequest) -> Any:
     return await screener.request(
@@ -355,6 +363,11 @@ async def suggest_allocation(req: AllocationRequest) -> Any:
     return await orders.request("POST", "/v1/allocations", json=req.model_dump(mode="json"), idempotent=True)
 
 
+@api.post("/tax", dependencies=[needs(P.ORDERS_PLAN)])
+async def tax_of_a_sale(req: TaxRequest) -> Any:
+    return await orders.request("POST", "/v1/tax", json=req.model_dump(mode="json"), idempotent=True)
+
+
 @api.post("/order-plans", status_code=201, dependencies=[needs(P.ORDERS_PLAN)])
 async def create_order_plan(
     req: PlanRequest, user: Person, idempotency_key: Annotated[IdempotencyKey, Header()]
@@ -413,6 +426,16 @@ ingest = APIRouter(prefix="/api/ingest", dependencies=[Depends(collector)])
 @ingest.put("/instruments")
 async def put_instruments(items: Annotated[list[Instrument], Body(max_length=3000)]) -> Any:
     return await market.request("PUT", "/v1/instruments", json=[i.model_dump() for i in items])
+
+
+@ingest.put("/classes")
+async def put_classes(items: Annotated[list[StockClass], Body(max_length=3000)]) -> Any:
+    return await market.request("PUT", "/v1/classes", json=[i.model_dump() for i in items])
+
+
+@ingest.put("/trades")
+async def put_trades(items: Annotated[list[Trade], Body(max_length=3000)]) -> Any:
+    return await market.request("PUT", "/v1/trades", json=[i.model_dump(mode="json") for i in items])
 
 
 @ingest.put("/candles")

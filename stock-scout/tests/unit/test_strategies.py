@@ -145,3 +145,30 @@ def test_impossible_combinations_are_refused():
         combine((A, 1), (A, 1))
     with pytest.raises(RuleError, match="only 2"):
         combine((A, 1), (B, 1), need=3)
+
+
+def classified():
+    f = TODAY.copy()
+    f["sector"] = ["Power" if i % 2 else "IT" for i in range(len(f))]
+    f["size"] = ["Large" if i < 20 else "" for i in range(len(f))]
+    return f
+
+
+def test_sector_size_and_the_most_from_one_sector():
+    f, part = classified(), (Part(ALL["momentum_12_1"], {"top_percent": 50.0}),)
+    everything = select(Recipe(part), f, min_turnover_cr=0).matched
+    power = select(Recipe(part, sectors=("Power",)), f, min_turnover_cr=0).matched
+    large = select(Recipe(part, sizes=("Large",)), f, min_turnover_cr=0).matched
+    # The strategy still ranks all stocks: the choice removes some of its matches, and adds none.
+    assert list(power.index) == [s for s in everything.index if f.at[s, "sector"] == "Power"]
+    assert set(large.index) == {s for s in everything.index if f.at[s, "size"] == "Large"}
+    req = ScreenRequest(strategy_id="x", min_turnover_cr=0, limit=200)
+    r = run(Recipe(part, per_sector=2), f, req, as_of=date(2026, 12, 18))
+    assert sorted(x.sector for x in r.rows) == ["IT", "IT", "Power", "Power"] and r.matched == len(everything)
+    assert "at most 2 from one sector" in r.notes[0] and r.rows[0].symbol == everything.index[0]
+
+
+def test_a_choice_that_cannot_work_is_explained():
+    f = classified().assign(sector="")
+    with pytest.raises(RuleError, match=r"sector of your stocks is not known yet: run scripts/sync\.sh"):
+        select(Recipe((Part(ALL["golden_cross"], {}),), sectors=("IT",)), f, min_turnover_cr=0)

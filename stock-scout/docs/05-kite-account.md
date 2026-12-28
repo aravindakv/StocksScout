@@ -221,7 +221,7 @@ Invented stocks let you develop at any time, without a login and without touchin
 ```python
 """Invented stocks for development and tests. None of them exists, and the prices mean nothing."""
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
@@ -293,6 +293,41 @@ def demo_holdings(universe: list[DemoStock]) -> list[dict[str, Any]]:
     ]
 
 
+DEMO_SECTORS = (
+    "Financial Services",
+    "Information Technology",
+    "Healthcare",
+    "Power",
+    "Consumer Durables",
+    "Chemicals",
+)
+
+
+def demo_classes(universe: list[DemoStock]) -> list[dict[str, str]]:
+    """Invented sectors and sizes: the first third is large, the next mid, the rest small."""
+    third = max(1, len(universe) // 3)
+    return [
+        {"symbol": s, "sector": DEMO_SECTORS[i % 6], "size": ("Large", "Mid", "Small")[min(i // third, 2)]}
+        for i, (s, _, _, _) in enumerate(universe)
+    ]
+
+
+def demo_trades(universe: list[DemoStock]) -> list[dict[str, Any]]:
+    """Purchases behind the invented holdings, one of each kind: held for more than a year; long-term in
+    about a month; half and half. The fourth holding has none, as if a file were missing."""
+    out = []
+    for h, ages in zip(demo_holdings(universe), ((500,), (335,), (500, 100), ()), strict=False):
+        end = date.fromisoformat(next(c for s, _, _, c in universe if s == h["symbol"])[-1][0])
+        out += [
+            {
+                "trade_id": f"{h['symbol']}-{n}", "symbol": h["symbol"], "day": f"{end - timedelta(days=age)}",
+                "side": "buy", "quantity": h["quantity"] / len(ages), "price": h["average_price"],
+            }
+            for n, age in enumerate(ages)
+        ]  # fmt: skip
+    return out
+
+
 def candle_frame(rows: list[Candle]) -> pd.DataFrame:
     """Candles in the form that field scripts receive."""
     frame = pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume"])
@@ -332,10 +367,11 @@ from zoneinfo import ZoneInfo
 import httpx
 import structlog
 
+from scout.collector import classes
 from scout.collector.kite_cli import Candle, KiteCli, KiteError, LoginRequired
 from scout.common.resilience import CircuitOpenError
 from scout.common.service import configure_logging
-from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
+from scout_sdk.sample import demo_classes, demo_holdings, demo_minutes, demo_trades, demo_universe
 
 log = structlog.get_logger()
 IST = ZoneInfo("Asia/Kolkata")
@@ -462,6 +498,7 @@ def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
         if s in listed
     ]
     scout.call("PUT", "/instruments", items)
+    scout.call("PUT", "/classes", classes.known(universe, {str(i["symbol"]) for i in items}))
     scout.call("PUT", "/holdings", kite.holdings())
 
     outcomes: dict[str, int] = {}
@@ -489,6 +526,7 @@ def load_demo(scout: Scout) -> int:
     scout.call(
         "PUT", "/instruments", [{"symbol": s, "name": n, "instrument_token": t} for s, n, t, _ in universe]
     )
+    scout.call("PUT", "/classes", demo_classes(universe))
     for symbol, _, _, candles in universe:
         scout.put_candles(symbol, "replace", candles)
         bars = demo_minutes(candles)
@@ -500,6 +538,7 @@ def load_demo(scout: Scout) -> int:
             complete=True,
         )
     scout.call("PUT", "/holdings", demo_holdings(universe))
+    scout.call("PUT", "/trades", demo_trades(universe))
     log.info("demo_loaded", stocks=len(universe))
     return 0
 
@@ -572,40 +611,41 @@ Before 16:00 the sync stops at yesterday, because today's candle is still moving
 **`data/universe.csv`**
 
 ```text
-Company Name,Symbol
-Asian Paints,ASIANPAINT
-Axis Bank,AXISBANK
-Bajaj Finance,BAJFINANCE
-Bharti Airtel,BHARTIARTL
-Cipla,CIPLA
-Dr. Reddy's Laboratories,DRREDDY
-HCL Technologies,HCLTECH
-HDFC Bank,HDFCBANK
-Hindustan Unilever,HINDUNILVR
-ICICI Bank,ICICIBANK
-Infosys,INFY
-ITC,ITC
-Kotak Mahindra Bank,KOTAKBANK
-Larsen & Toubro,LT
-Mahindra & Mahindra,M&M
-Maruti Suzuki,MARUTI
-Nestle India,NESTLEIND
-NTPC,NTPC
-Power Grid,POWERGRID
-Reliance Industries,RELIANCE
-State Bank of India,SBIN
-Sun Pharma,SUNPHARMA
-Tata Consultancy Services,TCS
-Tata Steel,TATASTEEL
-Titan,TITAN
-UltraTech Cement,ULTRACEMCO
-Wipro,WIPRO
+Company Name,Industry,Symbol
+Asian Paints,Consumer Durables,ASIANPAINT
+Axis Bank,Financial Services,AXISBANK
+Bajaj Finance,Financial Services,BAJFINANCE
+Bharti Airtel,Telecommunication,BHARTIARTL
+Cipla,Healthcare,CIPLA
+Dr. Reddy's Laboratories,Healthcare,DRREDDY
+HCL Technologies,Information Technology,HCLTECH
+HDFC Bank,Financial Services,HDFCBANK
+Hindustan Unilever,Fast Moving Consumer Goods,HINDUNILVR
+ICICI Bank,Financial Services,ICICIBANK
+Infosys,Information Technology,INFY
+ITC,Fast Moving Consumer Goods,ITC
+Kotak Mahindra Bank,Financial Services,KOTAKBANK
+Larsen & Toubro,Construction,LT
+Mahindra & Mahindra,Automobile and Auto Components,M&M
+Maruti Suzuki,Automobile and Auto Components,MARUTI
+Nestle India,Fast Moving Consumer Goods,NESTLEIND
+NTPC,Power,NTPC
+Power Grid,Power,POWERGRID
+Reliance Industries,Oil Gas & Consumable Fuels,RELIANCE
+State Bank of India,Financial Services,SBIN
+Sun Pharma,Healthcare,SUNPHARMA
+Tata Consultancy Services,Information Technology,TCS
+Tata Steel,Metals & Mining,TATASTEEL
+Titan,Consumer Durables,TITAN
+UltraTech Cement,Construction Materials,ULTRACEMCO
+Wipro,Information Technology,WIPRO
 ```
 
  For a serious screen, use the NIFTY 500:
 
 1. Open <https://www.niftyindices.com>, find the NIFTY 500 page, and download its list of constituents.
-2. Save it as `data/universe.csv`. Only the `Symbol` column is used.
+2. Save it as `data/universe.csv`. The columns `Symbol` and `Industry` are used. `Industry` is the sector on the page. If you write your own list, add that column.
+3. For large, mid and small caps, run `scripts/download.sh sizes` (guide 17).
 
 Index members change twice a year, so refresh the file every six months.
 

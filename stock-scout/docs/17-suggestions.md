@@ -182,9 +182,608 @@ exec .venv/bin/python -m scout.collector.live "$@"
 
 Strategies still use daily closing prices. Volume and averages of a half-finished day would mislead them.
 
-## 2. Company accounts from Screener.in
+## 2. Downloads
 
-Kite has no company accounts. You download files from [Screener.in](https://www.screener.in) and import them.
+```bash
+scripts/download.sh sizes          # large, mid and small caps
+scripts/download.sh news           # company announcements
+scripts/download.sh accounts       # company accounts
+scripts/download.sh all            # all three
+```
+
+| | From | File | How often it asks | You need |
+|---|---|---|---|---|
+| `sizes` | [AMFI](https://www.amfiindia.com/otherdata/categorisation-of-stocks) | `data/sizes.csv` | Twice a year; while a new list is due, once a day | Nothing |
+| `news` | [NSE's feed](https://www.nseindia.in/static/rss-feed) | `data/downloads/Online_announcements.xml` | Once an hour at most | Nothing |
+| `accounts` | [IndianAPI](https://indianapi.in) | `data/downloads/my-screen.csv` | Each stock once in 30 days | A free key |
+
+Each one imports what it downloaded. To run them by themselves on weekdays, add this with `crontab -e`, with your own folder:
+
+```text
+5 10-18 * * 1-5  cd ~/my-scout && scripts/download.sh news      >> ~/scout-downloads.log 2>&1
+0 20 * * 1-5     cd ~/my-scout && scripts/download.sh all       >> ~/scout-downloads.log 2>&1
+```
+
+**Why not Screener.in itself?** Exporting a screen there [belongs to the paid plan](https://support.screener.in/article/28-export-screen-results), and it offers no interface for programs. So the accounts come from a service that is made for programs, and the result has the form of a Screener.in export. If you have the paid plan, your own export works as well.
+
+**The accounts, step by step**
+
+1. Get a free key at <https://indianapi.in>, and write it into `.env`: `INDIANAPI_KEY=…`
+2. `scripts/download.sh accounts --show INFY` prints the figures of one company and stores the whole answer. Compare them with Screener.in.
+3. `scripts/download.sh accounts` loads all stocks in your list. At one request for each, the 500 free ones a month are enough for a list of about 450. It stops at 450, remembers what it has, and continues next month. `--budget` changes that.
+
+Twelve figures are written if they are there: all of the table below except the pledged percentage. Return on equity, return on capital, debt, interest cover and growth are calculated from the yearly statements, so they can differ a little from other websites. What is missing stays empty.
+
+**NSE's feed.** NSE offers it so that programs can receive announcements automatically. Its general [terms of use](https://www.nseindia.in/static/nse-terms-of-use) forbid automated collection of data from the website and do not mention the feed. This program therefore reads only the feed, once an hour at most, under its own name, for you alone. If you do not want that, save the file with your browser. The feed holds only the latest announcements, so ask several times a day.
+
+**If a site refuses,** the program says so and stops. It does not pretend to be a browser. Save the file by hand, and import it with `scripts/import.sh news`, `accounts` or `sizes`.
+
+**`scout/collector/fundamentals.py`**
+
+```python
+"""Company accounts from IndianAPI (https://indianapi.in), written in the form of a Screener.in export.
+
+Screener.in has no interface for programs and exports whole screens only in its paid plan, so this uses a
+service that is made for programs and has a free plan of 500 requests a month. One stock is one request.
+
+The figures come from two places: ready-made ratios, and yearly statements from which the rest is
+calculated. A figure that is not there stays empty. It is never estimated.
+"""
+
+import csv
+import json
+import pathlib
+import time
+from collections.abc import Callable, Iterable
+from datetime import date
+from typing import Any
+
+import httpx
+
+from scout.collector.accounts import growth, number
+
+URL = "https://stock.indianapi.in/stock"
+PAUSE = 1.2  # seconds between two requests
+COLUMNS = (  # as Screener.in calls them, so that scripts/import.sh accounts reads the file unchanged
+    "Market Capitalization", "Price to Earning", "Return on equity", "Return on capital employed",
+    "Debt to equity", "Interest Coverage Ratio", "Sales growth 3Years", "Profit growth 3Years",
+    "YOY Quarterly sales growth", "YOY Quarterly profit growth", "Dividend yield", "Promoter holding",
+)  # fmt: skip
+RATIOS = {
+    "Market Capitalization": ("marketCap",),
+    "Price to Earning": (
+        "pPerEBasicExcludingExtraordinaryItemsTTM",
+        "pPerEIncludingExtraordinaryItemsTTM",
+        "pPerEExcludingExtraordinaryItemsMostRecentFiscalYear",
+    ),
+    "Dividend yield": ("currentDividendYieldCommonStockPrimaryIssueLTM",),
+}
+
+
+class ServiceProblem(Exception):
+    """The service cannot be used now. Further requests would fail as well."""
+
+
+class NotThisCompany(Exception):
+    """The service searches by name and found another company, or none."""
+
+
+class IndianApi:
+    def __init__(self, client: httpx.Client, key: str, sleep: Callable[[float], None] = time.sleep) -> None:
+        self.client, self.key, self.sleep, self.asked = client, key, sleep, False
+
+    def stock(self, symbol: str) -> dict[str, Any]:
+        for wait in (20, 60, None):
+            if self.asked:
+                self.sleep(PAUSE)
+            self.asked = True
+            try:
+                # No redirects: the key must not travel to another address.
+                r = self.client.get(
+                    URL, params={"name": symbol}, headers={"x-api-key": self.key}, follow_redirects=False
+                )
+            except httpx.HTTPError as exc:
+                raise ServiceProblem(f"indianapi.in is not reachable ({type(exc).__name__})") from None
+            if r.status_code in (429, 503) and wait:
+                self.sleep(wait)
+                continue
+            break
+        if r.status_code in (400, 401, 403):
+            raise ServiceProblem("indianapi.in does not accept the key. Check INDIANAPI_KEY in .env")
+        if r.status_code == 429:
+            raise ServiceProblem("indianapi.in says that the limit of your plan is reached")
+        if r.status_code == 404 and "endpoint" not in r.text.lower():
+            raise NotThisCompany("not found")
+        if r.status_code != 200:
+            raise ServiceProblem(f"indianapi.in answered {r.status_code}")
+        try:
+            body = r.json()
+        except ValueError:
+            raise ServiceProblem("indianapi.in sent something else than JSON") from None
+        if not isinstance(body, dict) or body.get("error"):
+            raise NotThisCompany(str(body.get("error") if isinstance(body, dict) else "no answer")[:100])
+        return body
+
+
+def flat(items: Any) -> dict[str, float]:
+    """[{"key": "marketCap", "value": "123"}, …] as a dictionary, without what is not a number."""
+    if not isinstance(items, list):
+        return {}
+    pairs = ((i.get("key"), number(i.get("value"))) for i in items if isinstance(i, dict))
+    return {str(k): v for k, v in pairs if k and v is not None and v == v}
+
+
+def statements(body: dict[str, Any], kind: str) -> list[tuple[str, dict[str, float]]]:
+    """The yearly or quarterly statements, oldest first, each as one dictionary."""
+    found = {}
+    for s in body.get("financials") or []:
+        if isinstance(s, dict) and str(s.get("Type", "")).lower() == kind and s.get("EndDate"):
+            parts = s.get("stockFinancialMap") or {}
+            found[str(s["EndDate"])[:10]] = flat(parts.get("BAL")) | flat(parts.get("INC"))
+    return sorted(found.items())
+
+
+def first(values: dict[str, float], *names: str) -> float | None:
+    return next((values[n] for n in names if n in values), None)
+
+
+def promoters(body: dict[str, Any]) -> float | None:
+    """The latest percentage in the group “Promoter” of the shareholding."""
+    for group in body.get("shareholding") or []:
+        if (
+            isinstance(group, dict)
+            and "promoter" in str(group.get("categoryName") or group.get("displayName")).lower()
+        ):
+            dated = [c for c in group.get("categories") or [] if isinstance(c, dict) and c.get("holdingDate")]
+            if dated:
+                return number(max(dated, key=lambda c: str(c["holdingDate"])).get("percentage"))
+    return None
+
+
+def change(new: float | None, old: float | None) -> float | None:
+    """Undefined if the older value is a loss, because a percentage would then mean nothing."""
+    return (new / old - 1) * 100 if new is not None and old is not None and old > 0 else None
+
+
+def read(body: dict[str, Any], symbol: str) -> dict[str, Any]:
+    profile = body.get("companyProfile") or {}
+    code = str(profile.get("exchangeCodeNse") or "").strip().upper()
+    if code != symbol:
+        raise NotThisCompany(f"the service answered with {code or 'a company without an NSE symbol'}")
+    ratios: dict[str, float] = {}
+    for group in (body.get("keyMetrics") or {}).values():
+        ratios |= flat(group)
+    figures: dict[str, float | None] = {name: first(ratios, *keys) for name, keys in RATIOS.items()}
+
+    years = [v for _, v in statements(body, "annual")]
+    if years:
+        sales = [first(y, "TotalRevenue", "Revenue") for y in years]
+        profit = [first(y, "NetIncome") for y in years]
+        figures["Sales growth 3Years"] = growth(sales, 3)
+        figures["Profit growth 3Years"] = growth(profit, 3)
+        y = years[-1]
+        own, debt = first(y, "TotalEquity"), first(y, "TotalDebt")
+        before = first(y, "NetIncomeBeforeTaxes", "OperatingIncome")
+        interest = first(y, "InterestExpense", "InterestInc(Exp)Net-Non-OpTotal", "InterestExpenseNet")
+        if own and own > 0:
+            figures["Return on equity"] = None if profit[-1] is None else profit[-1] / own * 100
+            figures["Debt to equity"] = None if debt is None else debt / own
+            if debt is not None and (work := first(y, "OperatingIncome")) is not None:
+                figures["Return on capital employed"] = work / (own + debt) * 100
+        if before is not None and interest and "NetIncomeBeforeTaxes" in y:
+            figures["Interest Coverage Ratio"] = (before + abs(interest)) / abs(interest)
+
+    quarters = dict(statements(body, "interim"))
+    if quarters:
+        end = max(quarters)
+        now, ago = quarters[end], quarters.get(f"{int(end[:4]) - 1}{end[4:]}", {})
+        figures["YOY Quarterly sales growth"] = change(
+            first(now, "TotalRevenue", "Revenue"), first(ago, "TotalRevenue", "Revenue")
+        )
+        figures["YOY Quarterly profit growth"] = change(first(now, "NetIncome"), first(ago, "NetIncome"))
+    figures["Promoter holding"] = promoters(body)
+    data = {c: round(v, 2) for c in COLUMNS if (v := figures.get(c)) is not None}
+    return {"name": str(body.get("companyName") or symbol), "data": data}
+
+
+class Memory:
+    """What was downloaded when, so that an interrupted run continues and no request is spent twice."""
+
+    def __init__(self, path: pathlib.Path) -> None:
+        self.path = path
+        try:
+            self.all: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            self.all = {"stocks": {}, "requests": {}}
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        part = self.path.with_suffix(".part")
+        part.write_text(json.dumps(self.all, ensure_ascii=False), encoding="utf-8")
+        part.replace(self.path)
+
+    def used(self, today: date) -> int:
+        return int(self.all["requests"].get(f"{today:%Y-%m}", 0))
+
+    def count(self, today: date) -> None:
+        self.all["requests"][f"{today:%Y-%m}"] = self.used(today) + 1
+        self.save()  # before the request, so that a crash cannot hide it
+
+    def older_than(self, symbol: str, today: date, days: int) -> bool:
+        s = self.all["stocks"].get(symbol)
+        return s is None or (today - date.fromisoformat(s["day"])).days >= days
+
+    def keep(self, symbol: str, today: date, company: dict[str, Any] | None) -> None:
+        before = self.all["stocks"].get(symbol, {}).get("company")
+        self.all["stocks"][symbol] = {"day": str(today), "company": company or before}
+        self.save()
+
+    def companies(self, symbols: Iterable[str]) -> dict[str, dict[str, Any]]:
+        known = {s: (self.all["stocks"].get(s) or {}).get("company") for s in symbols}
+        return {s: c for s, c in known.items() if c and c["data"]}
+
+
+def write_screen(path: pathlib.Path, companies: dict[str, dict[str, Any]]) -> int:
+    if companies:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["Name", "NSE Code", *COLUMNS])
+            for symbol, c in sorted(companies.items()):
+                w.writerow([c["name"], symbol, *(c["data"].get(x, "") for x in COLUMNS)])
+    return len(companies)
+```
+
+
+**`scout/collector/downloads.py`**
+
+```python
+"""Downloads what the web page needs beside Kite, from free services, and imports it.
+
+scripts/download.sh news        NSE's announcements  -> data/downloads/Online_announcements.xml
+scripts/download.sh accounts    company accounts     -> data/downloads/my-screen.csv
+scripts/download.sh sizes       large, mid and small caps from AMFI -> data/sizes.csv
+scripts/download.sh all         all three; what is still fresh is not downloaded again
+scripts/download.sh accounts --show INFY    what the service knows about one stock, stores nothing
+
+Each source is asked rarely and under this program's own name. If a site refuses, the program stops and
+says so. It does not pretend to be a browser: save the file by hand then, and use scripts/import.sh.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+from collections.abc import Callable, Iterable
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+import structlog
+
+from scout.collector import classes, fundamentals
+from scout.collector.imports import import_accounts, import_news
+from scout.collector.sync import Scout, explain_errors, from_environment, read_universe
+from scout.common.service import configure_logging
+
+log = structlog.get_logger()
+IST = ZoneInfo("Asia/Kolkata")
+FOLDER = pathlib.Path("data/downloads")
+UNIVERSE = pathlib.Path("data/universe.csv")
+AGENT = "stock-scout/1.0 (personal use, one computer)"
+NEWS_URL = "https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml"
+NEWS_EVERY = timedelta(minutes=55)
+SIZE_URLS = (
+    "https://portal.amfiindia.com/spages/AverageMarketCapitalization{day}.xlsx",
+    "https://www.amfiindia.com/Themes/Theme1/downloads/AverageMarketCapitalization{day}.xlsx",
+)
+SIZE_EVERY = timedelta(days=1)  # AMFI publishes in January and July; until then, ask once a day at most
+MAX_BYTES = 20_000_000
+
+
+class DownloadProblem(Exception):
+    """Nothing was downloaded. The message says why."""
+
+
+def fetch(url: str, client: httpx.Client) -> bytes | None:
+    """The content, or None if there is no such file."""
+    try:
+        with client.stream("GET", url) as r:
+            if r.status_code == 404:
+                return None
+            if r.status_code != 200:
+                raise DownloadProblem(
+                    f"{r.url.host} answered {r.status_code}. Open the address in your browser and save the file"
+                )
+            parts, size = [], 0
+            for part in r.iter_bytes():
+                parts.append(part)
+                size += len(part)
+                if size > MAX_BYTES:
+                    raise DownloadProblem(f"the file from {r.url.host} is larger than expected")
+            return b"".join(parts)
+    except httpx.HTTPError as exc:
+        raise DownloadProblem(f"{httpx.URL(url).host} is not reachable ({type(exc).__name__})") from None
+
+
+def new_client() -> httpx.Client:
+    return httpx.Client(timeout=60, follow_redirects=True, headers={"user-agent": AGENT})
+
+
+def fresh(path: pathlib.Path, age: timedelta) -> bool:
+    return path.exists() and time.time() - path.stat().st_mtime < age.total_seconds()
+
+
+def store(path: pathlib.Path, content: bytes) -> None:
+    """Either the whole new file or the old one, never half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_suffix(path.suffix + ".part")
+    part.write_bytes(content)
+    part.replace(path)
+
+
+# ---------- announcements ----------
+def news(scout: Scout, client: httpx.Client) -> int:
+    path = FOLDER / "Online_announcements.xml"
+    if fresh(path, NEWS_EVERY):
+        log.info("still_fresh", file=str(path), hint="NSE is asked once an hour at most")
+        return 0
+    content = fetch(NEWS_URL, client)
+    if not content or b"<rss" not in content[:2000]:
+        raise DownloadProblem("NSE did not send its feed. Save it with your browser instead")
+    store(path, content)
+    log.info("downloaded", file=str(path), kilobytes=len(content) // 1000)
+    return import_news(scout, [path], pathlib.Path("data/feeds.txt"), UNIVERSE)
+
+
+# ---------- sizes ----------
+def half_years(today: date) -> Iterable[date]:
+    """The ends of the last two half-years. The newest list appears some days after its end."""
+    ends = [date(y, m, d) for y in (today.year, today.year - 1) for m, d in ((12, 31), (6, 30))]
+    return [e for e in ends if e < today][:2]
+
+
+def sizes(scout: Scout, client: httpx.Client, today: date) -> int:
+    for end in half_years(today):
+        path = FOLDER / f"AverageMarketCapitalization{end:%d%b%Y}.xlsx"
+        asked = path.with_suffix(".not-yet")
+        if not path.exists():
+            if fresh(asked, SIZE_EVERY):
+                continue
+            for url in SIZE_URLS:
+                if content := fetch(url.format(day=f"{end:%d%b%Y}"), client):
+                    store(path, content)
+                    break
+            else:
+                store(asked, b"")
+                log.info("not_published_yet", half_year_until=str(end))
+                continue
+        return use_sizes(scout, path)
+    raise DownloadProblem(
+        "AMFI's list was not found. Download the Excel file from amfiindia.com, "
+        "“Categorisation of Stocks”, and import it: scripts/import.sh sizes FILE.xlsx"
+    )
+
+
+def use_sizes(scout: Scout, path: pathlib.Path) -> int:
+    found = classes.read_amfi(path)
+    classes.write_sizes(found, classes.SIZES)
+    mine = {s["symbol"] for s in scout.call("GET", "/sync-state")}
+    items = classes.known(UNIVERSE, mine)
+    if items:
+        scout.call("PUT", "/classes", items)
+    log.info(
+        "sizes_imported",
+        file=path.name,
+        your_stocks=len([i for i in items if i["size"]]),
+        size_not_known=sorted(mine - found.keys())[:20],
+    )
+    return 0
+
+
+# ---------- accounts ----------
+def accounts(
+    scout: Scout, client: httpx.Client, key: str, today: date, *, older_than: int, budget: int,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:  # fmt: skip
+    wanted = read_universe(UNIVERSE)
+    memory = fundamentals.Memory(FOLDER / "accounts.json")
+    api = fundamentals.IndianApi(client, key, sleep=sleep)
+    due = [s for s in wanted if memory.older_than(s, today, older_than)]
+    empty = stopped = 0
+    for n, symbol in enumerate(due, 1):
+        if memory.used(today) >= budget:
+            log.warning("monthly_budget_used", requests=budget, left_for_next_month=len(due) - n + 1)
+            break
+        memory.count(today)
+        try:
+            company = fundamentals.read(api.stock(symbol), symbol)
+        except fundamentals.NotThisCompany as exc:
+            log.warning("skipped", symbol=symbol, reason=str(exc))
+            memory.keep(symbol, today, None)  # asking again tomorrow would cost a request for the same answer
+            continue
+        except fundamentals.ServiceProblem as exc:
+            log.error("stopped", reason=str(exc))
+            stopped = 1
+            break
+        empty = 0 if company["data"] else empty + 1
+        memory.keep(symbol, today, company)
+        if empty == 3:  # do not spend the month's requests on answers that this program cannot read
+            log.error(
+                "stopped", reason="three answers without figures. See: scripts/download.sh accounts --show"
+            )
+            stopped = 1
+            break
+        if n % 25 == 0 or n == len(due):
+            log.info("progress", done=n, of=len(due), requests_this_month=memory.used(today))
+    path = FOLDER / "my-screen.csv"
+    if not (count := fundamentals.write_screen(path, memory.companies(wanted))):
+        log.warning("no_accounts", hint="nothing was stored")
+        return 1
+    log.info("written", file=str(path), companies=count)
+    return import_accounts(scout, [path], None) or stopped
+
+
+def show(client: httpx.Client, key: str, symbol: str) -> int:
+    answer = fundamentals.IndianApi(client, key).stock(symbol)
+    store(FOLDER / f"{symbol}.json", json.dumps(answer, indent=1, ensure_ascii=False).encode())
+    company = fundamentals.read(answer, symbol)
+    print(f"{company['name']}: {len(company['data'])} figures")
+    for name in fundamentals.COLUMNS:
+        print(f"  {name:32} {company['data'].get(name, 'not found')}")
+    print(f"The whole answer is in {FOLDER / f'{symbol}.json'}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("what", choices=["news", "accounts", "sizes", "all"])
+    parser.add_argument("--show", metavar="SYMBOL", help="only show the accounts of one stock")
+    parser.add_argument("--older-than", type=int, default=30, metavar="DAYS", help="refresh accounts after")
+    parser.add_argument("--budget", type=int, default=450, help="most requests for accounts in a month")
+    args = parser.parse_args()
+    configure_logging("download")
+    key, today = os.environ.get("INDIANAPI_KEY", "").strip(), datetime.now(IST).date()
+    jobs: dict[str, Callable[[], int]] = {}
+    with new_client() as client:
+        if args.what in ("accounts", "all") and not key:
+            hint = "get a free key at https://indianapi.in and write it into .env: INDIANAPI_KEY=…"
+            if args.what == "accounts":
+                sys.exit(hint)
+            log.warning("accounts_skipped", hint=hint)
+        if args.show:
+            return show(client, key, args.show.upper())
+        scout = from_environment()
+        if args.what in ("sizes", "all"):
+            jobs["sizes"] = lambda: sizes(scout, client, today)
+        if args.what in ("accounts", "all") and key:
+            jobs["accounts"] = lambda: accounts(
+                scout, client, key, today, older_than=args.older_than, budget=args.budget
+            )
+        if args.what in ("news", "all"):
+            jobs["news"] = lambda: news(scout, client)
+        failed = 0
+        for name, job in jobs.items():  # one source that fails does not stop the others
+            try:
+                failed |= job()
+            except (DownloadProblem, classes.ListProblem, fundamentals.ServiceProblem) as exc:
+                log.error("not_downloaded", what=name, reason=str(exc))
+                failed = 1
+        return failed
+
+
+if __name__ == "__main__":
+    explain_errors(main)
+```
+
+
+**`scripts/download.sh`**
+
+```bash
+#!/usr/bin/env bash
+# Downloads announcements, company accounts and the list of large, mid and small caps, and imports them.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+INGEST_KEY="$(sed -n 's/^INGEST_KEY=//p' .env)"
+INDIANAPI_KEY="$(sed -n 's/^INDIANAPI_KEY=//p' .env)"
+PORT="$(sed -n 's/^PORT=//p' .env)"
+export INGEST_KEY INDIANAPI_KEY SCOUT_URL="http://localhost:${PORT:-8080}"
+exec .venv/bin/python -m scout.collector.downloads "${@:---help}"
+```
+
+
+**Sectors** need no download of their own. They are the column `Industry` of the NIFTY 500 list that you save as `data/universe.csv` (guide 05). NSE Indices does not allow programs to fetch that list, so save it with your browser, twice a year.
+
+**`scout/collector/classes.py`**
+
+```python
+"""Sector and size of each stock, to spread the money.
+
+Sector: the column "Industry" of data/universe.csv. The NIFTY 500 list of NSE Indices has it already.
+Size: AMFI, the association of the Indian fund houses, ranks all listed companies twice a year. The
+first 100 are large caps, the next 150 mid caps, all others small caps. Funds must use this list.
+"""
+
+import csv
+import pathlib
+import re
+from typing import Any
+
+import openpyxl
+
+SIZES = pathlib.Path("data/sizes.csv")
+
+
+class ListProblem(Exception):
+    """The file cannot be used. The message says why."""
+
+
+def sectors(universe: pathlib.Path) -> dict[str, str]:
+    with universe.open(newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    found = {r["Symbol"].strip(): (r.get("Industry") or r.get("Sector") or "").strip() for r in rows}
+    return {s: name[:80] for s, name in found.items() if len(name) >= 2}
+
+
+def sizes(path: pathlib.Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        return {r["Symbol"].strip(): r["Size"].strip() for r in csv.DictReader(f)}
+
+
+def known(
+    universe: pathlib.Path, listed: set[str], size_file: pathlib.Path | None = None
+) -> list[dict[str, Any]]:
+    of, size = sectors(universe), sizes(size_file or SIZES)
+    return [
+        {"symbol": s, "sector": of.get(s), "size": size.get(s)}
+        for s in sorted(listed)
+        if s in of or s in size
+    ]
+
+
+def read_amfi(path: pathlib.Path) -> dict[str, str]:
+    """NSE symbol -> Large, Mid or Small, from AMFI's Excel file."""
+    try:
+        book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except Exception as exc:  # noqa: BLE001 - whatever is wrong with the file, it is not usable
+        raise ListProblem(f"{path.name} is not a readable Excel file ({type(exc).__name__})") from None
+    symbol = size = None
+    found: dict[str, str] = {}
+    for row in book.worksheets[0].iter_rows(values_only=True):
+        cells = [re.sub(r"\s+", " ", str(c)).strip() if c is not None else "" for c in row]
+        if symbol is None or size is None:
+            low = [c.lower() for c in cells]
+            symbol = next((i for i, c in enumerate(low) if c.startswith("nse symbol")), None)
+            size = next((i for i, c in enumerate(low) if c.startswith("categori")), None)
+            continue
+        name = cells[size].split(" ")[0].title() if size < len(cells) else ""
+        if name in ("Large", "Mid", "Small") and re.fullmatch(r"[A-Z0-9&\-]{2,30}", cells[symbol]):
+            found[cells[symbol]] = name
+    book.close()
+    count = {n: list(found.values()).count(n) for n in ("Large", "Mid", "Small")}
+    # A few companies are listed on BSE only, so fewer than 100 and 150 are normal.
+    if not 80 <= count["Large"] <= 100 or not 120 <= count["Mid"] <= 150 or not count["Small"]:
+        raise ListProblem(f"{path.name} does not look like AMFI's list: it has {count}")
+    return found
+
+
+def write_sizes(found: dict[str, str], path: pathlib.Path) -> None:
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Symbol", "Size"])
+        w.writerows(sorted(found.items()))
+```
+
+
+## 3. Company accounts from Screener.in
+
+You can also export files from [Screener.in](https://www.screener.in) yourself and import them.
 
 **One file for many companies.** Run any stock screen there, [press Export](https://support.screener.in/article/28-export-screen-results), and import the CSV:
 
@@ -371,7 +970,7 @@ def from_company(path: pathlib.Path, symbol: str) -> dict[str, Any]:
 ```
 
 
-## 3. News
+## 4. News
 
 Two ways, and the first always works:
 
@@ -380,7 +979,7 @@ scripts/import.sh news ~/Downloads/Online_announcements.xml    # a feed that you
 scripts/import.sh news                                          # all feeds listed in data/feeds.txt
 ```
 
-`data/feeds.txt` is empty on purpose. **Add only feeds whose terms allow automatic reading.** The National Stock Exchange offers [feeds with company announcements](https://www.nseindia.in/static/rss-feed), but its [terms of use](https://www.nseindia.in/static/nse-terms-of-use) forbid automated data collection. So open such a feed in your browser, save it, and import the file.
+`scripts/download.sh news` gets NSE's announcements (part 2). For other feeds, write their addresses into `data/feeds.txt`. It is empty on purpose: **add only feeds that are offered for automatic reading.**
 
 **`data/feeds.txt`**
 
@@ -400,8 +999,8 @@ Words such as *resigns*, *auditor*, *fraud*, *pledge* or *penalty* raise a flag.
 """Reads headlines from RSS and Atom files and finds the company they belong to.
 
 Files that you saved in your browser always work. Addresses in data/feeds.txt are fetched as well.
-Add only feeds whose terms allow automatic reading: the National Stock Exchange, for example,
-publishes feeds for readers, but its terms of use forbid automated collection.
+Add only feeds that are offered for automatic reading. The one of the National Stock Exchange has its
+own program, scripts/download.sh news, which asks once an hour at most.
 """
 
 import pathlib
@@ -519,15 +1118,73 @@ def fetch(url: str) -> bytes:
 ```
 
 
+**`scout/collector/trades.py`**
+
+```python
+"""Your own trades, from the tradebook of Zerodha Console: Reports, Tradebook, segment Equity, CSV.
+
+One file covers at most a year, so download one for each year since your first purchase. Reading a file
+twice does no harm. Only the date, the number of shares and the price are used, for the tax.
+"""
+
+import csv
+import pathlib
+import re
+from datetime import date
+from typing import Any
+
+NEEDED = {"symbol", "trade_date", "segment", "trade_type", "quantity", "price", "trade_id"}
+SERIES = re.compile(r"-(BE|BZ|BL|SM|ST|T0)$")  # INFY-BE is the same share as INFY
+
+
+class TradebookProblem(Exception):
+    """The file cannot be used. The message says why."""
+
+
+def read(path: pathlib.Path) -> list[dict[str, Any]]:
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        reader.fieldnames = [re.sub(r"\W+", "_", h.strip().lower()) for h in reader.fieldnames or []]
+        if missing := NEEDED - set(reader.fieldnames):
+            raise TradebookProblem(
+                f"the columns {', '.join(sorted(missing))} are missing. Is this the CSV of the tradebook?"
+            )
+        out = []
+        for n, r in enumerate(reader, 2):
+            if r["segment"].strip().upper() != "EQ":
+                continue
+            try:
+                out.append(
+                    {
+                        "trade_id": r["trade_id"].strip(),
+                        "symbol": SERIES.sub("", r["symbol"].strip().upper()),
+                        "day": str(date.fromisoformat(r["trade_date"].strip()[:10])),
+                        "side": r["trade_type"].strip().lower(),
+                        "quantity": float(r["quantity"]),
+                        "price": float(r["price"]),
+                    }
+                )
+            except ValueError as exc:
+                raise TradebookProblem(
+                    f"line {n} cannot be read ({exc}). Use the file as downloaded: a spreadsheet program changes dates"
+                ) from None
+    if not out:
+        raise TradebookProblem("there are no trades of the segment EQ in it")
+    return out
+```
+
+
 **`scout/collector/imports.py`**
 
 ```python
-"""Imports company accounts and news.
+"""Imports company accounts, news, your trades and the sizes of companies.
 
 scripts/import.sh accounts screen.csv                      a screen exported from Screener.in
 scripts/import.sh accounts Infosys.xlsx --symbol INFY      the Excel file of one company
 scripts/import.sh news announcements.xml                   a feed that you saved in your browser
 scripts/import.sh news                                     the feeds listed in data/feeds.txt
+scripts/import.sh trades tradebook-*.csv                   your trades from Zerodha Console, for the tax
+scripts/import.sh sizes AverageMarketCap.xlsx              AMFI's list of large, mid and small caps
 """
 
 import argparse
@@ -538,7 +1195,7 @@ from urllib.parse import urlsplit
 
 import structlog
 
-from scout.collector import accounts, news
+from scout.collector import accounts, news, trades
 from scout.collector.sync import Scout, explain_errors, from_environment
 from scout.common.service import configure_logging
 
@@ -592,20 +1249,48 @@ def import_news(scout: Scout, files: list[pathlib.Path], feeds: pathlib.Path, un
     return failed
 
 
+def import_trades(scout: Scout, files: list[pathlib.Path]) -> int:
+    failed = 0
+    for path in files:
+        try:
+            items = trades.read(path)
+        except (trades.TradebookProblem, OSError, UnicodeDecodeError) as exc:
+            log.error("not_imported", file=path.name, reason=str(exc))
+            failed = 1
+            continue
+        new = sum(
+            scout.call("PUT", "/trades", items[i : i + 3000])["new"] for i in range(0, len(items), 3000)
+        )
+        days = [i["day"] for i in items]
+        log.info(
+            "trades_imported", file=path.name, trades=len(items), new=new, first=min(days), last=max(days)
+        )
+    return failed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("what", choices=["accounts", "news"])
+    parser.add_argument("what", choices=["accounts", "news", "trades", "sizes"])
     parser.add_argument("files", nargs="*", type=pathlib.Path)
     parser.add_argument("--symbol", help="NSE symbol, for the Excel file of one company")
     args = parser.parse_args()
     configure_logging("import")
-    if args.what == "accounts" and not args.files:
-        sys.exit("Name at least one file from Screener.in.")
+    if args.what != "news" and not args.files:
+        sys.exit("Name at least one file.")
     scout = from_environment()
     if args.what == "accounts":
         return import_accounts(scout, args.files, args.symbol)
+    if args.what == "trades":
+        return import_trades(scout, args.files)
+    if args.what == "sizes":
+        from scout.collector.downloads import classes, use_sizes
+
+        try:
+            return use_sizes(scout, args.files[0])
+        except (classes.ListProblem, OSError) as exc:
+            sys.exit(str(exc))
     return import_news(scout, args.files, pathlib.Path("data/feeds.txt"), pathlib.Path("data/universe.csv"))
 
 
@@ -632,7 +1317,7 @@ exec .venv/bin/python -m scout.collector.imports "$@"
 ```
 
 
-## 4. The rules
+## 5. The rules
 
 **`plugins/advice.yaml`**
 
@@ -719,7 +1404,7 @@ checks:
 - Each check speaks for a stock, against it, or neither. Its weight says how much it counts.
 - The score is the balance from −100 to 100. Checks without data do not count, and the page names them.
 - From 40 points: "Consider buying". Below −20: "Avoid", or "Consider selling" if you hold the stock.
-- A serious headline, or more than 25% of your holdings in one stock, is always mentioned.
+- A serious headline, more than 25% of your holdings in one stock, or more than 40% in one sector, is always mentioned.
 
 The file is read again for every suggestion, so a change counts at once. A mistake in it is explained on the page.
 
@@ -749,6 +1434,7 @@ from scout.common.extra_fields import ACCOUNT_FIELDS, TODAY_FIELDS
 from scout_sdk import Params, Strategy
 
 LARGE_SHARE_PCT = 25  # of all holdings in one stock
+LARGE_SECTOR_PCT = 40  # of all holdings in one sector
 # Headlines that a person should read before doing anything. The words only raise a flag. They always
 # count, also if a language model has read the headline and found nothing.
 SERIOUS = re.compile(
@@ -840,12 +1526,21 @@ def stop_distance(atr_pct: float) -> float | None:
 
 
 def suggest(
-    p: Policy, f: pd.DataFrame, holdings: list[dict[str, Any]], news: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
+    p: Policy, f: pd.DataFrame, holdings: list[dict[str, Any]], news: list[dict[str, Any]],
+    sectors: dict[Any, str] | None = None,
+) -> list[dict[str, Any]]:  # fmt: skip
+    """`sectors` has the sector of every stock, also of holdings that are not judged this time."""
     v = votes(p.checks, f)
     points = score(p.checks, v)
     held = {h["symbol"]: h for h in holdings}
     all_value = sum(h["quantity"] * h["last_price"] for h in holdings)
+    of = sectors or {}
+    by_sector: dict[str, float] = {}
+    for x in holdings:
+        if name := of.get(x["symbol"]):
+            by_sector[name] = (
+                by_sector.get(name, 0) + x["quantity"] * x["last_price"] / (all_value or 1) * 100
+            )
     out = []
     for symbol in f.index:
         row, vote = f.loc[symbol], v.loc[symbol]
@@ -863,16 +1558,20 @@ def suggest(
         private = []  # what only the owner may read, so it is never sent to a language model
         if serious:
             bad.append(f"Read this headline first: {serious[0]}")
-        h, share = held.get(symbol), None
+        share: float | None = None
+        h = held.get(symbol)
         if h and all_value > 0:
             share = h["quantity"] * h["last_price"] / all_value * 100
             if share > LARGE_SHARE_PCT:
                 private.append(f"It makes up {share:.0f}% of your holdings already")
-                bad += private
+        if (part := by_sector.get(of.get(symbol, ""), 0)) > LARGE_SECTOR_PCT:
+            private.append(f"{of[symbol]} makes up {part:.0f}% of your holdings already")
+        bad += private
         used = dict.fromkeys(name for c in p.checks for name in c.fields)
         price = row["live_price"] if pd.notna(row.get("live_price")) else row["close"]
         out.append({
-            "symbol": symbol, "name": str(row["name"]), "price": round(float(price), 2),
+            "symbol": symbol, "name": str(row["name"]), "sector": str(row.get("sector", "")),
+            "size": str(row.get("size", "")), "price": round(float(price), 2),
             "live": bool(pd.notna(row.get("live_price"))),
             "suggestion": label(float(points[symbol]), p, held=h is not None, flagged=bool(serious)),
             "score": round(float(points[symbol])), "for": good, "against": bad,
@@ -1050,7 +1749,7 @@ async def news(pool: Pool, symbols: list[str], days: int) -> list[dict[str, Any]
 ```
 
 
-## 5. Do the rules work?
+## 6. Do the rules work?
 
 Press **Check these rules on the past**. It tests the price checks month by month, like any strategy (guide 07). Company accounts, live prices and news cannot be tested, because only today's values are known.
 
@@ -1058,7 +1757,7 @@ To test them on single stocks, tick some under **Suggestions**, or press **Test 
 
 If the result says "unproven", believe it. A list of good reasons is still only a list of good reasons.
 
-## 6. Who sees suggestions
+## 7. Who sees suggestions
 
 Only the role admin, which means you. Giving recommendations on securities to other people may need a registration with SEBI, even without payment (guide 15). The agents add the label to their answers for the admin only. The language model does not make suggestions. It can explain one when you press **Explain in plain words** (guide 18).
 
@@ -1197,6 +1896,17 @@ def test_live_figures_are_calculated_from_the_quote():
         np.isnan(out.at["A", "live_from_open_pct"])
         and np.isnan(out.at["B", "live_price"])
         and out.at["B", "acc_pe"] == 7
+    )
+
+
+def test_a_large_sector_is_named_only_to_the_owner():
+    of = {"X": "Power", "OTHER": "Power"}
+    r = advice.suggest(POLICY, frame(X=GOOD), held(), [], of)[0]
+    assert (
+        r["private"] == ["Power makes up 100% of your holdings already"] and r["private"][0] in r["against"]
+    )
+    assert (
+        advice.suggest(POLICY, frame(X=GOOD), held(), [], {"X": "Power", "OTHER": "IT"})[0]["private"] == []
     )
 ```
 
@@ -1451,6 +2161,298 @@ def test_only_https_addresses_are_read(tmp_path):
         "# comment\nhttps://a.example/rss\nhttp://b.example/rss\nfile:///etc/passwd\n"
     )
     assert feeds(tmp_path / "feeds.txt") == ["https://a.example/rss"] and feeds(tmp_path / "none") == []
+```
+
+
+**`tests/unit/test_classes.py`**
+
+```python
+import openpyxl
+import pytest
+
+from scout.collector import classes, trades
+
+HEAD = ["Sr. No.", "Company name", "ISIN", "BSE Symbol", "BSE 6 month Avg", "NSE Symbol", "NSE 6 month Avg", "MSEI Symbol",
+        "MSEI 6 month Avg", "Average of All Exchanges (Rs. Cr.)", "Categorization as per SEBI Circular dated Oct 6, 2017"]  # fmt: skip
+
+
+def amfi(path, n=600, head=HEAD):
+    """Built like the list of 30 June 2026: a title, a header, then one row for each company."""
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(
+        ["Average Market Capitalization of listed companies during the six months ended 30 June 2026"]
+    )
+    sheet.append(head)
+    for i in range(1, n + 1):
+        code = f"S{i}" if i % 40 else None  # some are on BSE only
+        size = "Large Cap" if i <= 100 else "Mid Cap" if i <= 250 else "Small Cap"
+        sheet.append([i, f"Company {i}", f"INE{i:09d}", f"B{i}", 1, code, 1, "-", None, 1, size])
+    book.save(path)
+    return path
+
+
+def test_reads_amfis_list(tmp_path):
+    found = classes.read_amfi(amfi(tmp_path / "a.xlsx"))
+    assert (found["S1"], found["S101"], found["S251"]) == ("Large", "Mid", "Small") and "S40" not in found
+
+
+def test_refuses_what_is_not_the_list(tmp_path):
+    (tmp_path / "x.xlsx").write_text("<html>")
+    for path in (
+        tmp_path / "x.xlsx",
+        amfi(tmp_path / "b.xlsx", n=50),
+        amfi(tmp_path / "c.xlsx", head=["a"] * 11),
+    ):
+        with pytest.raises(classes.ListProblem):
+            classes.read_amfi(path)
+
+
+def test_sector_and_size_are_joined(tmp_path):
+    u, s = tmp_path / "u.csv", tmp_path / "s.csv"
+    u.write_text(
+        "Company Name,Industry,Symbol,Series,ISIN Code\nInfosys,Information Technology,INFY,EQ,X\nY,,YY,EQ,X\n"
+    )
+    classes.write_sizes({"INFY": "Large", "ZZ": "Small"}, s)
+    assert classes.known(u, {"INFY", "YY"}, s) == [
+        {"symbol": "INFY", "sector": "Information Technology", "size": "Large"}
+    ]
+    assert classes.known(u, {"INFY"}, tmp_path / "none.csv")[0]["size"] is None
+
+
+def test_the_example_list_has_sectors():
+    assert len(classes.sectors(classes.pathlib.Path("data/universe.csv"))) >= 25
+
+
+BOOK = """symbol,isin,trade_date,exchange,segment,series,trade_type,auction,quantity,price,trade_id,order_id,order_execution_time
+INFY,INE009A01021,2025-03-03,NSE,EQ,EQ,buy,false,10.000000,1500.500000,123,9,2025-03-03T10:00:00
+TATASTEEL-BE,INE081A01020,2025-04-03,NSE,EQ,BE,sell,false,5,150,124,9,2025-04-03T10:00:00
+NIFTY25APRFUT,,2025-04-03,NSE,FO,,sell,false,50,23000,125,9,2025-04-03T10:00:00
+"""
+
+
+def test_reads_the_tradebook(tmp_path):
+    p = tmp_path / "t.csv"
+    p.write_text(BOOK)
+    a, b = trades.read(p)
+    assert a == {
+        "trade_id": "123",
+        "symbol": "INFY",
+        "day": "2025-03-03",
+        "side": "buy",
+        "quantity": 10,
+        "price": 1500.5,
+    }
+    assert (b["symbol"], b["side"]) == ("TATASTEEL", "sell")
+
+
+def test_explains_a_tradebook_that_cannot_be_used(tmp_path):
+    p = tmp_path / "t.csv"
+    for text, reason in (
+        ("a,b\n1,2\n", "columns"),
+        (BOOK.replace("2025-03-03,", "03/03/25,"), "line 2"),
+        (BOOK.replace(",EQ,", ",MF,"), "no trades"),
+    ):
+        p.write_text(text)
+        with pytest.raises(trades.TradebookProblem, match=reason):
+            trades.read(p)
+```
+
+
+**`tests/unit/test_downloads.py`**
+
+```python
+"""The downloads against imitations of the three services. Nothing here goes to the internet."""
+
+import json
+from datetime import date
+
+import httpx
+import pytest
+
+from scout.collector import downloads, fundamentals
+from scout.collector.accounts import from_screen
+from tests.unit.test_classes import amfi
+
+TODAY = date(2027, 1, 4)
+
+
+def statement(end, kind, sales, profit, **more):
+    inc = {
+        "TotalRevenue": sales,
+        "NetIncome": profit,
+        "OperatingIncome": profit * 1.5,
+        "NetIncomeBeforeTaxes": profit * 1.4,
+    }
+    bal = {"TotalEquity": 1000, "TotalDebt": 250}
+    return {
+        "EndDate": end, "Type": kind,
+        "stockFinancialMap": {k: [{"key": n, "value": str(v)} for n, v in d.items()] for k, d in (("INC", inc | more), ("BAL", bal))},
+    }  # fmt: skip
+
+
+def answer(symbol, **change):
+    return {
+        "companyName": f"{symbol} Ltd", "industry": "x", "companyProfile": {"exchangeCodeNse": symbol},
+        "keyMetrics": {"priceandVolume": [{"key": "marketCap", "value": "5000"}],
+                       "valuation": [{"key": "pPerEBasicExcludingExtraordinaryItemsTTM", "value": "21.5"}, {"key": "x", "value": None}]},
+        "financials": [
+            *(statement(f"{y}-03-31", "Annual", 1000 * 1.1 ** (y - 2022), 100 * 1.2 ** (y - 2022), InterestExpense=14) for y in range(2022, 2027)),
+            statement("2025-09-30", "Interim", 200, 20), statement("2026-09-30", "Interim", 250, 30),
+        ],
+        "shareholding": [{"categoryName": "Promoter", "categories": [{"holdingDate": "2026-06-30", "percentage": "51.2"},
+                                                                    {"holdingDate": "2026-09-30", "percentage": "50.1"}]}],
+    } | change  # fmt: skip
+
+
+class Scout:
+    def __init__(self, *symbols):
+        self.symbols, self.sent = symbols, {}
+
+    def call(self, method, path, body=None):
+        if method == "GET":
+            return [{"symbol": s, "name": ""} for s in self.symbols]
+        self.sent[path] = body
+        return {"new": len(body), "stored": len(body)}
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    (tmp_path / "universe.csv").write_text(
+        "Company Name,Industry,Symbol\nA,Power,AAA\nB,Healthcare,BBB\nC,Power,CCC\n"
+    )
+    monkeypatch.setattr(downloads, "FOLDER", tmp_path / "dl")
+    monkeypatch.setattr(downloads, "UNIVERSE", tmp_path / "universe.csv")
+    monkeypatch.setattr(downloads.classes, "SIZES", tmp_path / "sizes.csv")
+    return tmp_path
+
+
+def client(handler):
+    seen = []
+
+    def handle(request):
+        seen.append(request)
+        return handler(request)
+
+    return httpx.Client(transport=httpx.MockTransport(handle), headers={"user-agent": downloads.AGENT}), seen
+
+
+def accounts(scout, c, **kw):
+    options = {"older_than": 30, "budget": 450, "sleep": lambda _: None} | kw
+    return downloads.accounts(scout, c, "secret", TODAY, **options)
+
+
+def test_figures_by_hand():
+    d = fundamentals.read(answer("AAA"), "AAA")["data"]
+    assert (d["Market Capitalization"], d["Price to Earning"], d["Promoter holding"]) == (5000, 21.5, 50.1)
+    assert (d["Sales growth 3Years"], d["Profit growth 3Years"], d["Debt to equity"]) == (10, 20, 0.25)
+    profit = 100 * 1.2**4
+    assert d["Return on equity"] == round(profit / 10, 2) and d["Return on capital employed"] == round(
+        profit * 1.5 / 12.5, 2
+    )
+    assert d["Interest Coverage Ratio"] == round((profit * 1.4 + 14) / 14, 2)
+    assert (d["YOY Quarterly sales growth"], d["YOY Quarterly profit growth"]) == (25, 50)
+    assert "Dividend yield" not in d  # not in the answer, so not in the file
+
+
+def test_another_company_is_never_taken():
+    with pytest.raises(fundamentals.NotThisCompany):
+        fundamentals.read(answer("AAAPOWER"), "AAA")
+
+
+def test_writes_the_file_that_the_importer_reads(folder):
+    scout = Scout("AAA", "BBB", "CCC")
+    c, seen = client(
+        lambda r: httpx.Response(
+            200, json=answer("AAA") if r.url.params["name"] == "AAA" else {"error": "Stock not found"}
+        )
+    )
+    assert accounts(scout, c) == 0
+    items, skipped = from_screen(folder / "dl" / "my-screen.csv")
+    assert [i["symbol"] for i in items] == ["AAA"] and skipped == [] and items[0]["data"]["acc_pe"] == 21.5
+    assert scout.sent["/accounts"] == items and len(seen) == 3
+    assert {r.headers["x-api-key"] for r in seen} == {"secret"} and "secret" not in str(seen[0].url)
+    assert accounts(scout, c) == 0 and len(seen) == 3  # nothing is asked twice within 30 days
+
+
+def test_the_budget_of_the_month_holds_over_several_runs(folder):
+    c, seen = client(lambda r: httpx.Response(200, json=answer(r.url.params["name"])))
+    accounts(Scout("AAA"), c, budget=2)
+    accounts(Scout("AAA"), c, budget=2)
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize(("status", "reason"), [(401, "key"), (429, "limit"), (500, "500"), (302, "302")])
+def test_a_problem_of_the_service_stops_the_run_and_keeps_what_is_there(folder, status, reason, caplog):
+    replies = iter([httpx.Response(200, json=answer("AAA"))])
+    c, seen = client(
+        lambda _: next(
+            replies, httpx.Response(status, text="x", headers={"location": "https://other.example/"})
+        )
+    )
+    scout = Scout("AAA", "BBB", "CCC")
+    assert accounts(scout, c) == 1 and scout.sent["/accounts"][0]["symbol"] == "AAA"
+    assert len(seen) == (4 if status == 429 else 2) and all(r.url.host == "stock.indianapi.in" for r in seen)
+
+
+def test_answers_in_another_form_do_not_eat_the_budget(folder):
+    c, seen = client(
+        lambda r: httpx.Response(200, json={"companyProfile": {"exchangeCodeNse": r.url.params["name"]}})
+    )
+    (folder / "universe.csv").write_text("Symbol\n" + "\n".join(f"S{i}" for i in range(20)))
+    assert accounts(Scout("S1"), c) == 1 and len(seen) == 3
+
+
+FEED = b"""<?xml version="1.0"?><rss version="2.0"><channel><item><title>A</title>
+<link>https://nsearchives.nseindia.in/corporate/a.pdf</link><description>AAA has informed the Exchange |SUBJECT: x</description>
+<pubDate>03-Jan-2027 20:12:27</pubDate></item></channel></rss>"""
+
+
+def test_announcements_are_asked_once_an_hour(folder):
+    class Named(Scout):
+        def call(self, method, path, body=None):
+            return (
+                [{"symbol": "AAA", "name": "Alpha"}] if method == "GET" else super().call(method, path, body)
+            )
+
+    scout = Named()
+    c, seen = client(lambda _: httpx.Response(200, content=FEED.replace(b">A<", b">Alpha Limited<")))
+    assert downloads.news(scout, c) == 0 and scout.sent["/news"][0]["symbol"] == "AAA"
+    assert (folder / "dl" / "Online_announcements.xml").exists()
+    assert downloads.news(scout, c) == 0 and len(seen) == 1
+    assert seen[0].headers["user-agent"].startswith("stock-scout")
+
+
+def test_a_refusal_is_said_and_not_worked_around(folder):
+    c, seen = client(lambda _: httpx.Response(403))
+    with pytest.raises(downloads.DownloadProblem, match="403"):
+        downloads.news(Scout(), c)
+    assert len(seen) == 1
+    c, _ = client(lambda _: httpx.Response(200, content=b"<html>please enable cookies"))
+    with pytest.raises(downloads.DownloadProblem, match="browser"):
+        downloads.news(Scout(), c)
+
+
+def test_the_newest_list_of_sizes_is_used(folder):
+    content = amfi(folder / "source.xlsx").read_bytes()
+    c, seen = client(
+        lambda r: httpx.Response(200, content=content) if "30Jun2026" in r.url.path else httpx.Response(404)
+    )
+    (folder / "universe.csv").write_text("Industry,Symbol\nPower,S1\nPower,S300\n")
+    scout = Scout("S1", "S300")
+    assert downloads.sizes(scout, c, TODAY) == 0
+    assert [x["size"] for x in scout.sent["/classes"]] == ["Large", "Small"]
+    assert ["31Dec2026" in r.url.path for r in seen] == [True, True, False]
+    downloads.sizes(scout, c, TODAY)
+    assert len(seen) == 3  # December is asked again tomorrow, June never
+
+
+def test_an_interrupted_file_is_not_left_behind(folder):
+    memory = fundamentals.Memory(folder / "dl" / "accounts.json")
+    memory.count(TODAY)
+    assert json.loads((folder / "dl" / "accounts.json").read_text())["requests"] == {"2027-01": 1}
+    (folder / "dl" / "accounts.json").write_text("{broken")
+    assert fundamentals.Memory(folder / "dl" / "accounts.json").used(TODAY) == 0
 ```
 
 

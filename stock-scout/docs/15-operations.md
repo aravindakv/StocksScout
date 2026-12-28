@@ -90,12 +90,17 @@ Prices can always be loaded again. What you would miss are your saved strategies
 | You see | Cause | Do this |
 |---|---|---|
 | `no values yet for live_…` | The live program does not run | `scripts/live.sh` during market hours |
-| `no values yet for acc_…` | No accounts imported | `scripts/import.sh accounts FILE` |
+| `no values yet for acc_…` | No accounts imported | `scripts/download.sh accounts` or `scripts/import.sh accounts FILE` |
 | A sale or a triggered stop-loss is rejected for lack of authorisation | No DDPI, and the shares were not authorised that day | Guide 16, section 5 |
 | A new strategy does not appear | It was rejected | System button, or `python -m scout_sdk.check FILE` |
 | `no values yet for …` | A new field was never calculated | `scripts/sync.sh --rebuild` |
 | `your role (…) does not allow this` | The role lacks the permission | `scout.gateway.users role NAME ROLE` |
 | `Kite is not ready. Run kite auth login` | The session has ended | Sign in, then sync again |
+| `the sector of your stocks is not known yet` | No column `Industry` in the list | Guide 05, section 5, then sync |
+| `the size of your stocks is not known yet` | AMFI's list is missing | `scripts/download.sh sizes` |
+| `not_downloaded … answered 403` | The site refuses programs | Save the file with your browser and use `scripts/import.sh` |
+| `three answers without figures` | The free service changed its answers | `scripts/download.sh accounts --show INFY`, and look at the stored answer |
+| The tax shows two amounts | The day of the purchase is not known | Guide 16, "The tax of a sale" |
 | `not_on_nse` in the sync output | Symbol renamed or delisted | Update `data/universe.csv` |
 | `no market data yet` | Nothing loaded | `scripts/sync.sh` or `scripts/sync.sh --demo` |
 | `run scripts/make_env.py first` | No `.env` | Create it |

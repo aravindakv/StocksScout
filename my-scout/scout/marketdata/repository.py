@@ -9,7 +9,7 @@ from typing import Any
 import pandas as pd
 from psycopg import AsyncConnection
 
-from scout.common.contracts import CandleBatch, Holding, Instrument
+from scout.common.contracts import CandleBatch, Holding, Instrument, StockClass, Trade
 from scout.common.db import Pool
 from scout_sdk import FieldScript
 from scout_sdk.fields import compute_features, snapshot_rows
@@ -29,6 +29,16 @@ async def upsert_instruments(pool: Pool, items: list[Instrument]) -> None:
                  tick_size = excluded.tick_size, active = true""",
             [(i.symbol, i.name, i.instrument_token, i.tick_size) for i in items],
         )
+
+
+async def classify(pool: Pool, items: list[StockClass]) -> int:
+    """Sector and size come from different lists, so each one leaves the other as it is."""
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.executemany(
+            "update instruments set sector = coalesce(%s, sector), size = coalesce(%s, size) where symbol = %s",
+            [(i.sector, i.size, i.symbol) for i in items],
+        )
+        return max(cur.rowcount, 0)
 
 
 async def sync_state(pool: Pool) -> list[dict[str, Any]]:
@@ -121,15 +131,18 @@ async def features_as_of(pool: Pool, day: date | None) -> dict[str, Any]:
         if as_of is None:
             return {"as_of": None, "rows": []}
         cur = await conn.execute(
-            """select distinct on (f.symbol) f.symbol, i.name, i.tick_size, f.date, f.data
+            """select distinct on (f.symbol) f.symbol, i.name, i.tick_size, i.sector, i.size, f.date, f.data
                from features f join instruments i using (symbol)
                where i.active and f.date <= %s and f.date > %s order by f.symbol, f.date desc""",
             (as_of, as_of - timedelta(days=10)),
         )
         rows = [
-            {"symbol": r["symbol"], "name": r["name"], "tick_size": r["tick_size"], **r["data"]}
+            {
+                "symbol": r["symbol"], "name": r["name"], "tick_size": r["tick_size"],
+                "sector": r["sector"], "size": r["size"] or "", **r["data"],
+            }
             for r in await cur.fetchall()
-        ]
+        ]  # fmt: skip
     return {"as_of": as_of, "rows": rows}
 
 
@@ -154,4 +167,24 @@ async def replace_holdings(pool: Pool, items: list[Holding]) -> None:
 async def holdings(pool: Pool) -> list[dict[str, Any]]:
     async with pool.connection() as conn:
         cur = await conn.execute("select * from holdings order by quantity * last_price desc")
+        return await cur.fetchall()
+
+
+async def put_trades(pool: Pool, items: list[Trade]) -> int:
+    """The same trade from two files is stored once."""
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.executemany(
+            """insert into trades (trade_id, symbol, day, side, quantity, price) values (%s, %s, %s, %s, %s, %s)
+               on conflict do nothing""",
+            [(t.trade_id, t.symbol, t.day, t.side, t.quantity, t.price) for t in items],
+        )
+        return max(cur.rowcount, 0)
+
+
+async def trades(pool: Pool) -> list[dict[str, Any]]:
+    """Oldest first. On one day the purchases come first, because only bought shares can be delivered."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "select symbol, day, side, quantity, price from trades order by day, side, trade_id"
+        )
         return await cur.fetchall()

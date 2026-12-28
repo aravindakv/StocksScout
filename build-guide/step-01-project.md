@@ -102,6 +102,7 @@ build/
 *.egg-info/
 backups/
 old-files/
+data/downloads/
 ```
 
 

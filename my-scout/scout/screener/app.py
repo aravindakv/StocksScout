@@ -180,7 +180,16 @@ async def resolve(req: Selectable) -> Recipe:
         extra, need = [*c.rules, *extra], need or c.need
         if not req.more:
             saved_id, name = p.strategy_id, c.name
-    return Recipe(tuple(parts), tuple(extra), need or 1, saved_id, name)
+    return Recipe(
+        tuple(parts),
+        tuple(extra),
+        need or 1,
+        tuple(req.sectors),
+        tuple(req.sizes),
+        req.per_sector,
+        saved_id,
+        name,
+    )
 
 
 @api.get("/strategies")
@@ -209,6 +218,16 @@ async def list_strategies() -> list[dict[str, Any]]:
 @api.get("/fields")
 async def fields() -> dict[str, str]:
     return plugins.current.fields | TODAY_FIELDS
+
+
+@api.get("/classes")
+async def classes() -> dict[str, dict[str, int]]:
+    """The sectors and sizes that your stocks have, with the number of stocks in each."""
+    frame, _, _ = await snapshot.get()
+    return {
+        c: {str(k): int(n) for k, n in frame[c].value_counts().sort_index().items() if k}
+        for c in ("sector", "size")
+    }
 
 
 @api.get("/plugins")
@@ -273,6 +292,11 @@ async def delete_custom(strategy_id: str) -> dict[str, int]:
 
 
 async def testable(req: Selectable) -> Recipe:
+    if req.sizes:
+        raise rules.RuleError(
+            "the size of a company is known for today only. Today's large companies are those that did well, so a "
+            "test on them would be looking into the future. Clear the choice of size for the backtest"
+        )
     recipe = await resolve(req)
     if of_today := sorted(fields_used(recipe) & TODAY_FIELDS.keys()):
         raise rules.RuleError(
@@ -344,7 +368,7 @@ async def suggestions(req: AdviceRequest) -> dict[str, Any]:
         points = advice.score(p.checks, advice.votes(p.checks, ok)).sort_index()
         wanted = list(points.sort_values(ascending=False, kind="stable").index[: req.limit])
     news = await market.request("GET", "/v1/news", params={"symbol": wanted[:50]}) if wanted else []
-    rows = advice.suggest(p, frame.loc[wanted], holdings, news)
+    rows = advice.suggest(p, frame.loc[wanted], holdings, news, frame["sector"].to_dict())
     return {"as_of": as_of, "stale": stale, "rows": rows, "notes": advice.remarks(rows)}
 
 

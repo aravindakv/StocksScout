@@ -10,7 +10,7 @@ You build the system in 16 steps. After each step something works, and you can t
 | [4](step-04-kit.md) | The kit for strategies: fields, the gate, plug-in loading | Unit tests |
 | [5](step-05-market-data.md) | Market data service, also for graphs, live prices, accounts and news | Postgres; the service alone |
 | [6](step-06-strategies.md) | 13 strategies, and the engine that combines them | Unit tests |
-| [7](step-07-screener.md) | Screener service, two backtests, rules for suggestions | Postgres; the service alone |
+| [7](step-07-screener.md) | Screener service, two backtests with capital gains tax, rules for suggestions | Postgres; the service alone |
 | [8](step-08-agents.md) | The seven agents and their guardrails | Unit tests; a question without any service |
 | [9](step-09-queue.md) | Queue, agents API, worker, and the program that asks Claude | Postgres, Redis; the real `claude` with an imitation of its API |
 | [10](step-10-gateway.md) | Sign-in, roles, the web page with its graphs | Unit tests; the page alone |

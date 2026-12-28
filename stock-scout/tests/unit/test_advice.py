@@ -129,3 +129,14 @@ def test_live_figures_are_calculated_from_the_quote():
         and np.isnan(out.at["B", "live_price"])
         and out.at["B", "acc_pe"] == 7
     )
+
+
+def test_a_large_sector_is_named_only_to_the_owner():
+    of = {"X": "Power", "OTHER": "Power"}
+    r = advice.suggest(POLICY, frame(X=GOOD), held(), [], of)[0]
+    assert (
+        r["private"] == ["Power makes up 100% of your holdings already"] and r["private"][0] in r["against"]
+    )
+    assert (
+        advice.suggest(POLICY, frame(X=GOOD), held(), [], {"X": "Power", "OTHER": "IT"})[0]["private"] == []
+    )

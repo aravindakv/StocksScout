@@ -1,28 +1,28 @@
-Company Name,Symbol
-Asian Paints,ASIANPAINT
-Axis Bank,AXISBANK
-Bajaj Finance,BAJFINANCE
-Bharti Airtel,BHARTIARTL
-Cipla,CIPLA
-Dr. Reddy's Laboratories,DRREDDY
-HCL Technologies,HCLTECH
-HDFC Bank,HDFCBANK
-Hindustan Unilever,HINDUNILVR
-ICICI Bank,ICICIBANK
-Infosys,INFY
-ITC,ITC
-Kotak Mahindra Bank,KOTAKBANK
-Larsen & Toubro,LT
-Mahindra & Mahindra,M&M
-Maruti Suzuki,MARUTI
-Nestle India,NESTLEIND
-NTPC,NTPC
-Power Grid,POWERGRID
-Reliance Industries,RELIANCE
-State Bank of India,SBIN
-Sun Pharma,SUNPHARMA
-Tata Consultancy Services,TCS
-Tata Steel,TATASTEEL
-Titan,TITAN
-UltraTech Cement,ULTRACEMCO
-Wipro,WIPRO
+Company Name,Industry,Symbol
+Asian Paints,Consumer Durables,ASIANPAINT
+Axis Bank,Financial Services,AXISBANK
+Bajaj Finance,Financial Services,BAJFINANCE
+Bharti Airtel,Telecommunication,BHARTIARTL
+Cipla,Healthcare,CIPLA
+Dr. Reddy's Laboratories,Healthcare,DRREDDY
+HCL Technologies,Information Technology,HCLTECH
+HDFC Bank,Financial Services,HDFCBANK
+Hindustan Unilever,Fast Moving Consumer Goods,HINDUNILVR
+ICICI Bank,Financial Services,ICICIBANK
+Infosys,Information Technology,INFY
+ITC,Fast Moving Consumer Goods,ITC
+Kotak Mahindra Bank,Financial Services,KOTAKBANK
+Larsen & Toubro,Construction,LT
+Mahindra & Mahindra,Automobile and Auto Components,M&M
+Maruti Suzuki,Automobile and Auto Components,MARUTI
+Nestle India,Fast Moving Consumer Goods,NESTLEIND
+NTPC,Power,NTPC
+Power Grid,Power,POWERGRID
+Reliance Industries,Oil Gas & Consumable Fuels,RELIANCE
+State Bank of India,Financial Services,SBIN
+Sun Pharma,Healthcare,SUNPHARMA
+Tata Consultancy Services,Information Technology,TCS
+Tata Steel,Metals & Mining,TATASTEEL
+Titan,Consumer Durables,TITAN
+UltraTech Cement,Construction Materials,ULTRACEMCO
+Wipro,Information Technology,WIPRO

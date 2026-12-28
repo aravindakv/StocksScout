@@ -381,6 +381,27 @@ alter table marketdata.minutes owner to marketdata;
 ```
 
 
+**`db/migrations/007_sectors_sizes_trades.sql`**
+
+```sql
+-- What a company does and how large it is, to spread the money.
+alter table marketdata.instruments add column sector text not null default '';
+alter table marketdata.instruments add column size text check (size in ('Large', 'Mid', 'Small'));
+
+-- Your own purchases and sales from Zerodha's tradebook. The tax depends on when you bought.
+create table marketdata.trades (
+    trade_id  text not null,
+    symbol    text not null,
+    day       date not null,
+    side      text not null check (side in ('buy', 'sell')),
+    quantity  double precision not null check (quantity > 0),
+    price     double precision not null check (price >= 0),
+    primary key (day, trade_id, symbol, side)
+);
+alter table marketdata.trades owner to marketdata;
+```
+
+
 The tests start with an empty database each time:
 
 **`tests/integration/conftest.py`**
@@ -501,19 +522,21 @@ def run(argv: list[str], env: dict[str, str]) -> int:
 
 
 def load() -> None:
-    from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
+    from scout_sdk.sample import demo_classes, demo_holdings, demo_minutes, demo_trades, demo_universe
 
     stocks = demo_universe(date.today(), 60)
     url = f"http://127.0.0.1:{PORTS['marketdata']}/v1"
     with httpx.Client(headers={"x-internal-token": TOKEN}, timeout=60, trust_env=False) as c:
         listed = [{"symbol": s, "name": n, "instrument_token": t} for s, n, t, _ in stocks]
         c.put(f"{url}/instruments", json=listed).raise_for_status()
+        c.put(f"{url}/classes", json=demo_classes(stocks)).raise_for_status()
         for s, _, _, rows in stocks:
             body = {"symbol": s, "mode": "replace", "candles": rows}
             c.put(f"{url}/candles", json=body).raise_for_status()
             days = {"symbol": s, "first": rows[-5][0], "last": rows[-1][0], "bars": demo_minutes(rows)}
             c.put(f"{url}/minutes", json=days).raise_for_status()
         c.put(f"{url}/holdings", json=demo_holdings(stocks)).raise_for_status()
+        c.put(f"{url}/trades", json=demo_trades(stocks)).raise_for_status()
     print(f"loaded {len(stocks)} invented stocks")
 
 

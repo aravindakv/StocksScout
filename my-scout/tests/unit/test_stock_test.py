@@ -133,3 +133,14 @@ def test_costs_and_the_price_line():
         and sum(p["matched"] for p in free["prices"]) == free["stocks"][0]["matches"]
     )
     assert run(market(30), "ONE", "TWO")["prices"] == []
+
+
+def test_tax_is_shown_beside_the_result():
+    r = run(market(60, drift=3), amount=100_000)
+    s = r["stocks"][0]
+    assert (
+        s["hold_after_tax_pct"] < s["hold_total_pct"] and s["rule_after_tax_pct"] <= s["rule_total_pct"] + 0.1
+    )
+    gain = 100_000 * s["hold_total_pct"] / 100
+    assert s["hold_tax"] == pytest.approx((gain - 125_000) * 0.125, rel=0.02)  # one sale, after five years
+    assert "12.5%" in r["tax_rules"] and r["amount"] == 100_000

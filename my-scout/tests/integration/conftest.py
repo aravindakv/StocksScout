@@ -10,6 +10,7 @@ DB = f"{HOST}/scout_test"  # its own database, so that a test never deletes what
 ADMIN = f"postgresql://postgres:test@{DB}"
 SERVICES = ("marketdata", "screener", "agents", "gateway", "orders")
 
+
 @pytest.fixture(scope="session", autouse=True)
 def migrated():
     with psycopg.connect(f"postgresql://postgres:test@{HOST}/scout", autocommit=True) as c:

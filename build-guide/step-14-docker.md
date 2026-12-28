@@ -374,6 +374,9 @@ ANALYST_MODEL=
 DAILY_BUDGET_USD=0.50
 CLAUDE_CALLS_PER_DAY=150
 
+# Company accounts for scripts/download.sh, from the free plan of https://indianapi.in (guide 17).
+INDIANAPI_KEY=
+
 # Order desk (guide 16). false = practice, nothing is sent. true = confirmed orders are REAL.
 DESK_LIVE=false
 DESK_MAX_ORDER_INR=25000
@@ -578,6 +581,36 @@ def test_graphs_of_every_period(web):
     assert seen["1d"][0].endswith("T09:15") and seen["1y"][0] > seen["5y"][0] > seen["all"][0]
     assert web.get("/api/chart/NOPE").status_code == 404
     assert web.get("/static/chart.js").status_code == 200
+
+
+def test_the_backtest_shows_what_is_left_after_tax(web):
+    body = {"strategy_id": "momentum_12_1", "min_turnover_cr": 0}
+    r = web.post("/api/backtests", json=body | {"amount": 1_000_000}).json()["after_tax"]
+    assert r["amount"] == 1_000_000 and r["after"]["value"] <= r["before"]["value"] and r["years"]
+    refused = web.post("/api/backtests", json=body | {"sizes": ["Large"]})
+    assert refused.status_code == 422 and "looking into the future" in refused.json()["detail"]
+
+
+def test_sectors_and_sizes(web):
+    there = web.get("/api/classes").json()
+    assert sum(there["sector"].values()) == 60 and there["size"] == {"Large": 20, "Mid": 20, "Small": 20}
+    body = {"strategy_id": "low_volatility_trend", "min_turnover_cr": 0, "limit": 100}
+    everything = web.post("/api/screens", json=body).json()["rows"]
+    large = web.post("/api/screens", json=body | {"sizes": ["Large"], "per_sector": 1}).json()["rows"]
+    assert (
+        large and {r["size"] for r in large} == {"Large"} and len({r["sector"] for r in large}) == len(large)
+    )
+    assert {r["symbol"] for r in large} <= {r["symbol"] for r in everything}
+
+
+def test_the_tax_of_a_sale(web):
+    held = {h["symbol"]: h["quantity"] for h in web.get("/api/holdings").json()}
+    r = web.post("/api/tax", json={"lines": [{"symbol": s, "quantity": q} for s, q in held.items()]}).json()
+    by = {x["symbol"]: x for x in r["lines"]}
+    assert by["DEMO01"]["short_quantity"] == 0 and by["DEMO03"]["short_quantity"] == held["DEMO03"] / 2
+    assert (
+        by["DEMO02"]["wait"]["saves"] > 0 and not by["DEMO04"]["dates_known"] and r["tax_if_long"] < r["tax"]
+    )
 
 
 def test_chosen_stocks_on_the_past(web):
@@ -861,7 +894,7 @@ read -rsp 'Password: ' SCOUT_PASSWORD && export SCOUT_PASSWORD
 
 If you chose another user name than `admin`, also run `export SCOUT_USER=your-name` first.
 
-Expected: `26 passed`, after about two minutes. The tests use the system the way a browser does. They work with the invented stocks only.
+Expected: `29 passed`, after about two minutes. The tests use the system the way a browser does. They work with the invented stocks only.
 
 ## Test each service alone, inside Docker
 

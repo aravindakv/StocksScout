@@ -24,6 +24,29 @@ class Instrument(Strict):
     tick_size: float = Field(default=0.05, gt=0, description="prices must be a multiple of this")
 
 
+Size = Literal["Large", "Mid", "Small"]
+Sector = Annotated[str, Field(min_length=2, max_length=80)]
+
+
+class StockClass(Strict):
+    """What a company does and how large it is. What is not given stays as it was."""
+
+    symbol: Symbol
+    sector: Sector | None = None
+    size: Size | None = None
+
+
+class Trade(Strict):
+    """One purchase or sale of your own, from Zerodha's tradebook."""
+
+    trade_id: str = Field(min_length=1, max_length=40)
+    symbol: Symbol
+    day: Date
+    side: Literal["buy", "sell"]
+    quantity: float = Field(gt=0)
+    price: float = Field(ge=0)
+
+
 class CandleBatch(Strict):
     """Candles are [date, open, high, low, close, volume], oldest first."""
 
@@ -140,6 +163,9 @@ class Selectable(StrategyPart):
     )
     extra_rules: list[Rule] = Field(default=[], max_length=20)
     min_turnover_cr: float = Field(default=5.0, ge=0, description="20-day average traded value, ₹ crore")
+    sectors: list[Sector] = Field(default=[], max_length=60, description="only these; empty for all")
+    sizes: list[Size] = Field(default=[], max_length=3, description="only these; empty for all")
+    per_sector: int | None = Field(default=None, ge=1, le=50, description="most stocks from one sector")
     limit: int = Field(default=20, ge=1, le=200)
 
 
@@ -152,6 +178,8 @@ class ScreenRow(Strict):
     rank: int
     symbol: str
     name: str
+    sector: str = ""
+    size: str = ""
     metrics: dict[str, float | None]
     matched_by: list[str] = Field(default=[], description="ids of the strategies that this stock matched")
 
@@ -209,6 +237,9 @@ class CustomStrategy(Strict):
 
 class BacktestRequest(Selectable):
     cost_pct_per_trade_side: float = Field(default=0.15, ge=0, le=5)
+    amount: float = Field(
+        default=500_000, ge=1_000, le=1_000_000_000, description="₹ that are followed for the tax"
+    )
 
 
 class StockTestRequest(BacktestRequest):
@@ -284,6 +315,9 @@ class AllocationRequest(Strict):
     max_share_pct: float = Field(
         default=25, gt=0, le=100, description="largest share for one stock, % of the amount"
     )
+    max_sector_pct: float = Field(
+        default=100, gt=0, le=100, description="largest share for one sector, % of the amount"
+    )
     price_buffer_pct: float = Field(
         default=0.5, ge=0, le=5, description="limit price above the last close, %"
     )
@@ -312,6 +346,17 @@ class PlanRequest(Strict):
         if any((x.stop_pct is None) == (self.kind == "stop") for x in self.lines):
             raise ValueError("stop_pct belongs to every line of a stop-loss plan, and to no other")
         return self
+
+
+class SaleLine(Strict):
+    symbol: Symbol
+    quantity: float = Field(gt=0, le=10_000_000)
+
+
+class TaxRequest(Strict):
+    """Sales that are only considered. Nothing is stored or ordered."""
+
+    lines: list[SaleLine] = Field(min_length=1, max_length=200)
 
 
 class PlanDraft(PlanRequest):

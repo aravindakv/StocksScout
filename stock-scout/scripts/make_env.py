@@ -35,6 +35,9 @@ ANALYST_MODEL=
 DAILY_BUDGET_USD=0.50
 CLAUDE_CALLS_PER_DAY=150
 
+# Company accounts for scripts/download.sh, from the free plan of https://indianapi.in (guide 17).
+INDIANAPI_KEY=
+
 # Order desk (guide 16). false = practice, nothing is sent. true = confirmed orders are REAL.
 DESK_LIVE=false
 DESK_MAX_ORDER_INR=25000

@@ -213,7 +213,7 @@ from typing import Any
 import pandas as pd
 from psycopg import AsyncConnection
 
-from scout.common.contracts import CandleBatch, Holding, Instrument
+from scout.common.contracts import CandleBatch, Holding, Instrument, StockClass, Trade
 from scout.common.db import Pool
 from scout_sdk import FieldScript
 from scout_sdk.fields import compute_features, snapshot_rows
@@ -233,6 +233,16 @@ async def upsert_instruments(pool: Pool, items: list[Instrument]) -> None:
                  tick_size = excluded.tick_size, active = true""",
             [(i.symbol, i.name, i.instrument_token, i.tick_size) for i in items],
         )
+
+
+async def classify(pool: Pool, items: list[StockClass]) -> int:
+    """Sector and size come from different lists, so each one leaves the other as it is."""
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.executemany(
+            "update instruments set sector = coalesce(%s, sector), size = coalesce(%s, size) where symbol = %s",
+            [(i.sector, i.size, i.symbol) for i in items],
+        )
+        return max(cur.rowcount, 0)
 
 
 async def sync_state(pool: Pool) -> list[dict[str, Any]]:
@@ -325,15 +335,18 @@ async def features_as_of(pool: Pool, day: date | None) -> dict[str, Any]:
         if as_of is None:
             return {"as_of": None, "rows": []}
         cur = await conn.execute(
-            """select distinct on (f.symbol) f.symbol, i.name, i.tick_size, f.date, f.data
+            """select distinct on (f.symbol) f.symbol, i.name, i.tick_size, i.sector, i.size, f.date, f.data
                from features f join instruments i using (symbol)
                where i.active and f.date <= %s and f.date > %s order by f.symbol, f.date desc""",
             (as_of, as_of - timedelta(days=10)),
         )
         rows = [
-            {"symbol": r["symbol"], "name": r["name"], "tick_size": r["tick_size"], **r["data"]}
+            {
+                "symbol": r["symbol"], "name": r["name"], "tick_size": r["tick_size"],
+                "sector": r["sector"], "size": r["size"] or "", **r["data"],
+            }
             for r in await cur.fetchall()
-        ]
+        ]  # fmt: skip
     return {"as_of": as_of, "rows": rows}
 
 
@@ -358,6 +371,26 @@ async def replace_holdings(pool: Pool, items: list[Holding]) -> None:
 async def holdings(pool: Pool) -> list[dict[str, Any]]:
     async with pool.connection() as conn:
         cur = await conn.execute("select * from holdings order by quantity * last_price desc")
+        return await cur.fetchall()
+
+
+async def put_trades(pool: Pool, items: list[Trade]) -> int:
+    """The same trade from two files is stored once."""
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.executemany(
+            """insert into trades (trade_id, symbol, day, side, quantity, price) values (%s, %s, %s, %s, %s, %s)
+               on conflict do nothing""",
+            [(t.trade_id, t.symbol, t.day, t.side, t.quantity, t.price) for t in items],
+        )
+        return max(cur.rowcount, 0)
+
+
+async def trades(pool: Pool) -> list[dict[str, Any]]:
+    """Oldest first. On one day the purchases come first, because only bought shares can be delivered."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "select symbol, day, side, quantity, price from trades order by day, side, trade_id"
+        )
         return await cur.fetchall()
 ```
 
@@ -393,7 +426,9 @@ from scout.common.contracts import (
     MinuteBatch,
     NewsItem,
     Quote,
+    StockClass,
     Symbol,
+    Trade,
 )
 from scout.common.db import make_pool, ping
 from scout.common.plugins import PluginHost, watch
@@ -426,6 +461,11 @@ async def put_instruments(items: list[Instrument]) -> dict[str, int]:
         raise HTTPException(422, "the universe must not be empty")
     await repo.upsert_instruments(pool, items)
     return {"active": len(items)}
+
+
+@api.put("/classes")
+async def put_classes(items: list[StockClass]) -> dict[str, int]:
+    return {"stored": await repo.classify(pool, items)}
 
 
 @api.get("/sync-state")
@@ -480,6 +520,16 @@ async def put_holdings(items: list[Holding]) -> dict[str, int]:
 @api.get("/holdings")
 async def get_holdings() -> list[dict[str, Any]]:
     return await repo.holdings(pool)
+
+
+@api.put("/trades")
+async def put_trades(items: list[Trade]) -> dict[str, int]:
+    return {"new": await repo.put_trades(pool, items)}
+
+
+@api.get("/trades")
+async def get_trades() -> list[dict[str, Any]]:
+    return await repo.trades(pool)
 
 
 # ---------- live prices, company accounts, news ----------
@@ -692,7 +742,7 @@ from datetime import date, timedelta
 import psycopg
 import pytest
 
-from scout.common.contracts import CandleBatch, Holding, Instrument
+from scout.common.contracts import CandleBatch, Holding, Instrument, StockClass, Trade
 from scout.common.db import make_pool
 from scout.marketdata import repository as repo
 from scout_sdk import FieldScript
@@ -709,7 +759,7 @@ async def pool(url):
             p, [Instrument(symbol=s, name=s, instrument_token=i) for i, s in enumerate("AB")]
         )
         async with p.connection() as c:
-            await c.execute("truncate candles, features")
+            await c.execute("truncate candles, features, trades")
         yield p
 
 
@@ -779,6 +829,23 @@ async def test_field_scripts_are_stored_and_rebuilt(pool):
     row = (await repo.features_as_of(pool, None))["rows"][0]
     assert row["doubled"] == pytest.approx(row["close"] * 2)
     assert await repo.rebuild(pool, "B", [doubled]) == 0  # no candles, nothing to do
+
+
+async def test_sector_and_size_do_not_overwrite_each_other(pool):
+    await repo.ingest(pool, batch("A", demo_candles(7, END, 400), "replace"))
+    await repo.classify(
+        pool, [StockClass(symbol="A", sector="Power"), StockClass(symbol="UNKNOWN", sector="x1")]
+    )
+    await repo.classify(pool, [StockClass(symbol="A", size="Mid")])
+    row = (await repo.features_as_of(pool, None))["rows"][0]
+    assert (row["sector"], row["size"]) == ("Power", "Mid")
+
+
+async def test_a_trade_is_stored_once(pool):
+    t = Trade(trade_id="1", symbol="SOLD-LONG-AGO", day=END, side="sell", quantity=1, price=5)
+    first = t.model_copy(update={"trade_id": "9", "side": "buy"})
+    assert await repo.put_trades(pool, [t, t, first]) == 2 and await repo.put_trades(pool, [t]) == 0
+    assert [x["side"] for x in await repo.trades(pool)] == ["buy", "sell"]
 ```
 
 
@@ -863,19 +930,21 @@ def run(argv: list[str], env: dict[str, str]) -> int:
 
 
 def load() -> None:
-    from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
+    from scout_sdk.sample import demo_classes, demo_holdings, demo_minutes, demo_trades, demo_universe
 
     stocks = demo_universe(date.today(), 60)
     url = f"http://127.0.0.1:{PORTS['marketdata']}/v1"
     with httpx.Client(headers={"x-internal-token": TOKEN}, timeout=60, trust_env=False) as c:
         listed = [{"symbol": s, "name": n, "instrument_token": t} for s, n, t, _ in stocks]
         c.put(f"{url}/instruments", json=listed).raise_for_status()
+        c.put(f"{url}/classes", json=demo_classes(stocks)).raise_for_status()
         for s, _, _, rows in stocks:
             body = {"symbol": s, "mode": "replace", "candles": rows}
             c.put(f"{url}/candles", json=body).raise_for_status()
             days = {"symbol": s, "first": rows[-5][0], "last": rows[-1][0], "bars": demo_minutes(rows)}
             c.put(f"{url}/minutes", json=days).raise_for_status()
         c.put(f"{url}/holdings", json=demo_holdings(stocks)).raise_for_status()
+        c.put(f"{url}/trades", json=demo_trades(stocks)).raise_for_status()
     print(f"loaded {len(stocks)} invented stocks")
 
 

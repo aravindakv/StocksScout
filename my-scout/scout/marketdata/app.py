@@ -20,7 +20,9 @@ from scout.common.contracts import (
     MinuteBatch,
     NewsItem,
     Quote,
+    StockClass,
     Symbol,
+    Trade,
 )
 from scout.common.db import make_pool, ping
 from scout.common.plugins import PluginHost, watch
@@ -53,6 +55,11 @@ async def put_instruments(items: list[Instrument]) -> dict[str, int]:
         raise HTTPException(422, "the universe must not be empty")
     await repo.upsert_instruments(pool, items)
     return {"active": len(items)}
+
+
+@api.put("/classes")
+async def put_classes(items: list[StockClass]) -> dict[str, int]:
+    return {"stored": await repo.classify(pool, items)}
 
 
 @api.get("/sync-state")
@@ -107,6 +114,16 @@ async def put_holdings(items: list[Holding]) -> dict[str, int]:
 @api.get("/holdings")
 async def get_holdings() -> list[dict[str, Any]]:
     return await repo.holdings(pool)
+
+
+@api.put("/trades")
+async def put_trades(items: list[Trade]) -> dict[str, int]:
+    return {"new": await repo.put_trades(pool, items)}
+
+
+@api.get("/trades")
+async def get_trades() -> list[dict[str, Any]]:
+    return await repo.trades(pool)
 
 
 # ---------- live prices, company accounts, news ----------

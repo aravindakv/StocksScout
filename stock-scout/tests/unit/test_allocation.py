@@ -1,3 +1,4 @@
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -106,3 +107,33 @@ def test_stop_loss_prices_are_valid_and_in_order(price, stop, buffer, tick):
     trigger, limit = stop_prices(price, stop, buffer, tick)
     assert 0 < limit < trigger < price and all(x % Decimal(str(tick)) == 0 for x in (trigger, limit))
     assert float(trigger) == pytest.approx(price * (1 - stop / 100), abs=tick)
+
+
+def test_a_sector_has_its_own_limit():
+    assert capped_shares([1, 1, 1, 1], 1, ["IT", "IT", "IT", "Power"], 0.4) == pytest.approx(
+        [0.4 / 3] * 3 + [0.4]
+    )
+    assert capped_shares([1, 1], 1, ["IT", "IT"], 0.4) == pytest.approx([0.2, 0.2])  # the rest stays unspent
+    assert capped_shares([1, 1], 1, ["", ""], 0.4) == pytest.approx([0.5, 0.5])  # not known, so not limited
+    stocks = [replace(stock(n), sector=s) for n, s in (("A", "IT"), ("B", "IT"), ("C", "Power"), ("D", ""))]
+    lines, notes = allocate(stocks, 100_000, "equal", 50, 0, 30)
+    assert sum(x.value for x in lines[:2]) <= 30_000 and lines[2].value <= 30_000 and lines[3].value > 30_000
+    assert any("Held back to 30%" in n and "IT" in n for n in notes) and any("not known" in n for n in notes)
+
+
+@given(
+    st.lists(st.tuples(st.floats(0.01, 100), st.sampled_from(["", "a", "b", "c"])), min_size=1, max_size=20),
+    st.floats(0.02, 1),
+    st.floats(0.02, 1),
+)
+def test_no_limit_is_ever_broken(rows, cap, group_cap):
+    raw, groups = [r for r, _ in rows], [g for _, g in rows]
+    share = capped_shares(raw, cap, groups, group_cap)
+    assert sum(share) <= 1 + 1e-9 and all(0 <= x <= cap + 1e-9 for x in share)
+    totals = {g: sum(x for x, n in zip(share, groups, strict=True) if n == g) for g in set(groups)}
+    assert all(t <= group_cap + 1e-9 for g, t in totals.items() if g)
+    if sum(share) < 1 - 1e-6:  # money is left only if everybody has reached a limit
+        assert all(
+            x >= cap - 1e-6 or (g and totals[g] >= group_cap - 1e-6)
+            for x, g in zip(share, groups, strict=True)
+        )

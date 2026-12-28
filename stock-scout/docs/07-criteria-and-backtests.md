@@ -54,6 +54,20 @@ Operators are `<`, `<=`, `>`, `>=` and `between`. Percent fields are in percent,
 
 The list of fields is in guide 04, and in the web page when you point at a field name.
 
+## Sector and size
+
+Under **Sector and size**, tick what you want to see. Nothing ticked means all.
+
+| Setting | What it does |
+|---|---|
+| Large, mid, small | AMFI's list, which the Indian funds must follow: the first 100 companies by value, the next 150, all others |
+| Sectors | The column `Industry` of `data/universe.csv` |
+| Most stocks from one sector | Keeps the best few of each sector. This is the simplest way to a list that does not depend on one industry |
+
+The strategy still compares all stocks; the choice then removes some of its matches. Every result shows how its stocks are spread. The settings are not part of a saved strategy.
+
+The backtest works with sectors and with the limit for one sector. **It refuses the size:** today's large companies are those that did well, so a test on them would look into the future. How to get both lists is in guides 05 and 17.
+
 ## 2. Save it as a strategy
 
 **Save as strategy** stores the chosen strategies with their settings and weights, how many must match, and your criteria under a name, in the database. To keep plain criteria in Git instead, write them as a YAML file (guide 06). They then appear in the list, and the agents and backtests can use them like any other.
@@ -85,12 +99,14 @@ from typing import Any
 import pandas as pd
 
 from scout.common.contracts import BacktestRequest
-from scout.screener.engine import Recipe, select
+from scout.screener.engine import Recipe, select, spread_out
+from scout.screener.taxed import comparison
 
 CAVEATS = [
     "Survivorship bias: the test uses today's universe, so stocks that failed or left the index are missing. "
     "Real results would usually have been worse.",
-    "It assumes trades at the closing price that produced the signal, and leaves out taxes.",
+    "It assumes trades at the closing price that produced the signal. The monthly figures are before tax; "
+    "the part “After tax” shows what the tax takes.",
     "Trying many parameters and keeping the best one overstates what to expect. Hold back a period to check.",
 ]
 
@@ -98,14 +114,19 @@ CAVEATS = [
 def backtest(r: Recipe, frames: list[tuple[date, pd.DataFrame]], req: BacktestRequest) -> dict[str, Any]:
     periods: list[dict[str, Any]] = []
     previous: set[str] = set()
+    targets: list[list[str]] = []
+    average: list[float] = []
     for (day, now), (_, later) in zip(frames, frames[1:], strict=False):
         sel = select(r, now, min_turnover_cr=req.min_turnover_cr)
-        held = [x for x in sel.matched.index[: req.limit] if x in later.index]
+        held = [x for x in spread_out(sel.matched, r.per_sector).index[: req.limit] if x in later.index]
         eligible = sel.universe.index.intersection(later.index)
+        targets.append(held)
         if eligible.empty:
+            average.append(0.0)
             continue
         returns = (later.loc[eligible, "close"] / now.loc[eligible, "close"] - 1) * 100
         benchmark = float(returns.mean())
+        average.append(benchmark)
         if not held:
             previous = set()
             periods.append(
@@ -140,7 +161,26 @@ def backtest(r: Recipe, frames: list[tuple[date, pd.DataFrame]], req: BacktestRe
         "reading": reading(n, t),
         "caveats": CAVEATS,
         "periods": periods,
+        "after_tax": after_tax(frames, targets, average, req) if n else None,
     }
+
+
+def after_tax(
+    frames: list[tuple[date, pd.DataFrame]],
+    targets: list[list[str]],
+    average: list[float],
+    req: BacktestRequest,
+) -> dict[str, Any]:
+    ever = sorted({s for t in targets for s in t})
+    close = pd.DataFrame([f["close"].reindex(ever) for _, f in frames], index=range(len(frames)))
+    return comparison(
+        [d for d, _ in frames],
+        close,
+        targets,
+        average,
+        amount=req.amount,
+        cost=req.cost_pct_per_trade_side / 100,
+    )
 
 
 def reading(n: int, t: float | None) -> str:
@@ -154,7 +194,7 @@ def reading(n: int, t: float | None) -> str:
 ```
 
 
-How to read the result:
+How to read the first part of the result:
 
 | Value | Meaning |
 |---|---|
@@ -163,6 +203,348 @@ How to read the result:
 | t | Size of the difference compared with its own ups and downs. Beyond 3 or -3, luck is an unlikely explanation |
 
 Many people use 2 as the limit for t. With 13 strategies and many settings to try, a value of 2 turns up by chance quite often, so this project asks for 3.
+
+### After tax
+
+**`scout/common/tax.py`**
+
+```python
+"""Indian capital gains tax on listed shares sold on the exchange.
+
+  held up to 12 months      20% of the gain
+  held for longer           12.5% of the gain above ₹1.25 lakh in a financial year (April to March)
+
+Losses count first. A short-term loss reduces short-term gains, then long-term ones. A long-term loss
+reduces long-term gains only. What is left over can be used for eight more years.
+
+An estimate for your own planning, not tax advice. It leaves out the 4% health and education cess, any
+surcharge, and everything else in your tax return. If the law changes, change the numbers in TaxRules.
+"""
+
+import calendar
+from collections import deque
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from datetime import date
+
+
+@dataclass(frozen=True)
+class TaxRules:
+    short_pct: float = 20.0
+    long_pct: float = 12.5
+    long_free: float = 125_000.0  # of long-term gains in each financial year
+    long_after_months: int = 12
+    cess_pct: float = 0.0  # 4.0 adds the health and education cess: 20% becomes 20.8%
+    keep_losses_years: int = 8
+
+
+RULES = TaxRules()
+
+
+def add_months(day: date, months: int) -> date:
+    year, month = divmod(day.year * 12 + day.month - 1 + months, 12)
+    return date(year, month + 1, min(day.day, calendar.monthrange(year, month + 1)[1]))
+
+
+def is_long(bought: date, sold: date, rules: TaxRules = RULES) -> bool:
+    """Long-term means more than twelve months, so the anniversary itself is still short-term."""
+    return sold > add_months(bought, rules.long_after_months)
+
+
+def tax_year(day: date) -> int:
+    """The calendar year in which the financial year begins."""
+    return day.year if day.month >= 4 else day.year - 1
+
+
+def year_name(year: int) -> str:
+    return f"{year}-{(year + 1) % 100:02d}"
+
+
+@dataclass(frozen=True)
+class Lot:
+    """Shares that were bought together."""
+
+    bought: date
+    quantity: float
+    price: float
+
+
+@dataclass
+class Gains:
+    """Net gains of one financial year. Negative means a loss."""
+
+    short: float = 0.0
+    long: float = 0.0
+
+    def add(self, gain: float, *, long: bool) -> None:
+        if long:
+            self.long += gain
+        else:
+            self.short += gain
+
+    def plus(self, other: "Gains") -> "Gains":
+        return Gains(self.short + other.short, self.long + other.long)
+
+
+def take(lots: deque[Lot], quantity: float) -> list[Lot]:
+    """Removes shares from the oldest lots first, as the law wants it for a demat account."""
+    out: list[Lot] = []
+    while quantity > 1e-9 and lots:
+        lot = lots[0]
+        n = min(lot.quantity, quantity)
+        out.append(replace(lot, quantity=n))
+        quantity -= n
+        if lot.quantity - n > 1e-9:
+            lots[0] = replace(lot, quantity=lot.quantity - n)
+        else:
+            lots.popleft()
+    return out
+
+
+def gains_of(sold: Iterable[Lot], price: float, day: date, rules: TaxRules = RULES) -> Gains:
+    g = Gains()
+    for lot in sold:
+        g.add((price - lot.price) * lot.quantity, long=is_long(lot.bought, day, rules))
+    return g
+
+
+@dataclass
+class Books:
+    """Settles one financial year after the other, and remembers unused losses."""
+
+    rules: TaxRules = RULES
+    losses: list[tuple[int, bool, float]] = field(default_factory=list)  # year, long-term, amount
+
+    def settle(self, year: int, g: Gains) -> float:
+        short, long = g.short, g.long
+        if short < 0 < long:
+            used = min(-short, long)
+            short, long = short + used, long - used
+        left = []
+        for made, was_long, amount in self.losses:  # oldest first
+            if year - made > self.rules.keep_losses_years:
+                continue
+            if not was_long and short > 0:
+                used = min(amount, short)
+                short, amount = short - used, amount - used
+            if long > 0:
+                used = min(amount, long)
+                long, amount = long - used, amount - used
+            if amount > 1e-9:
+                left.append((made, was_long, amount))
+        left += [(year, was_long, -v) for was_long, v in ((False, short), (True, long)) if v < 0]
+        self.losses = left
+        r = self.rules
+        tax = max(short, 0) * r.short_pct / 100 + max(long - r.long_free, 0) * r.long_pct / 100
+        return tax * (1 + r.cess_pct / 100)
+
+
+def tax_on(g: Gains, before: Gains | None = None, rules: TaxRules = RULES) -> float:
+    """What a sale adds to the tax of a year in which the gains `before` were made already. Negative if
+    its losses save tax."""
+    start = before or Gains()
+    return Books(rules).settle(0, start.plus(g)) - Books(rules).settle(0, start)
+
+
+def in_words(rules: TaxRules = RULES) -> str:
+    """The rules in one sentence, for the page. It always matches the numbers above."""
+    extra = f" plus {rules.cess_pct:g}% cess" if rules.cess_pct else ", without cess and surcharge"
+    return (
+        f"{rules.short_pct:g}% on gains from shares held up to {rules.long_after_months} months, "
+        f"{rules.long_pct:g}% on longer ones above ₹{rules.long_free / 100_000:g} lakh in a financial year{extra}"
+    )
+```
+
+
+**`scout/screener/taxed.py`**
+
+```python
+"""What is left of a backtest after tax.
+
+Average returns are not enough here, because the tax depends on rupees, on dates and on the financial
+year. So an amount of money is really followed: every purchase is a lot with a date, a sale takes the
+oldest lots, and in April the tax for the past year is paid out of the same money. On the last day
+everything is sold, so that no tax is left waiting.
+
+Today's rates are used for all years: the question is what the strategy would leave you from now on,
+not what the tax would have been in 2021.
+"""
+
+from collections import deque
+from collections.abc import Sequence
+from datetime import date
+from typing import Any
+
+import pandas as pd
+
+from scout.common.tax import (
+    RULES,
+    Books,
+    Gains,
+    Lot,
+    TaxRules,
+    gains_of,
+    in_words,
+    is_long,
+    take,
+    tax_year,
+    year_name,
+)
+
+NO_TAX = TaxRules(short_pct=0, long_pct=0)
+
+
+class Portfolio:
+    def __init__(self, cash: float, cost: float, rules: TaxRules) -> None:
+        self.cash, self.cost, self.rules = cash, cost, rules
+        self.lots: dict[str, deque[Lot]] = {}
+        self.books, self.year = Books(rules), Gains()
+        self.sold = self.sold_short = 0.0  # value of all sales, and of those within twelve months
+
+    def quantity(self, symbol: str) -> float:
+        return sum(x.quantity for x in self.lots.get(symbol, ()))
+
+    def value(self, price: dict[str, float]) -> float:
+        return self.cash + sum(self.quantity(s) * price[s] for s in self.lots)
+
+    def buy(self, symbol: str, money: float, price: float, day: date) -> None:
+        money = min(money, self.cash)
+        if money > 1e-6:
+            self.cash -= money
+            lot = Lot(day, money * (1 - self.cost) / price, price)
+            self.lots.setdefault(symbol, deque()).append(lot)
+
+    def sell(self, symbol: str, quantity: float, price: float, day: date) -> None:
+        parts = take(self.lots[symbol], quantity)
+        for lot in parts:
+            g = gains_of([lot], price, day, self.rules)
+            self.year = self.year.plus(g)
+            self.sold += lot.quantity * price
+            self.sold_short += lot.quantity * price if not is_long(lot.bought, day, self.rules) else 0.0
+        self.cash += sum(x.quantity for x in parts) * price * (1 - self.cost)
+        if not self.lots[symbol]:
+            del self.lots[symbol]
+
+    def close_year(self, year: int) -> dict[str, Any]:
+        g, tax = self.year, self.books.settle(year, self.year)
+        self.year = Gains()
+        return {"year": year_name(year), "short": round(g.short), "long": round(g.long), "tax": round(tax)}
+
+    def pay(self, tax: float, price: dict[str, float], day: date) -> None:
+        """If there is not enough cash, the same part of every stock is sold for it."""
+        if tax > self.cash and self.lots:
+            stocks = self.value(price) - self.cash
+            part = min(1.0, (tax - self.cash) / (stocks * (1 - self.cost)))
+            for s in list(self.lots):
+                self.sell(s, self.quantity(s) * part, price[s], day)
+        self.cash -= tax
+
+
+def follow_money(
+    days: Sequence[date],
+    close: pd.DataFrame,
+    targets: Sequence[Sequence[str]],
+    *,
+    amount: float,
+    cost: float,
+    rules: TaxRules = RULES,
+) -> dict[str, Any]:
+    """`targets` says for each day which stocks to hold until the next one, all with the same weight."""
+    p, years, last = Portfolio(amount, cost, rules), [], len(days) - 1
+    prices = close.ffill()  # a stock that is not traded any more is sold at its last known price
+    running = tax_year(days[0])
+    for i, day in enumerate(days):
+        price = {str(s): float(v) for s, v in prices.iloc[i].items() if pd.notna(v)}
+        if tax_year(day) != running:
+            years.append(p.close_year(running))
+            p.pay(years[-1]["tax"], price, day)
+            running = tax_year(day)
+        wanted = [] if i == last else [s for s in targets[i] if s in price]
+        for s in [s for s in p.lots if s not in wanted]:
+            p.sell(s, p.quantity(s), price[s], day)
+        new = [s for s in wanted if s not in p.lots]
+        if not new:
+            continue
+        # A new stock gets an equal part of everything. If the sales did not bring enough for that,
+        # the stocks above their part are cut back, and only by what is missing.
+        part = p.value(price) / len(wanted)
+        over = {s: p.quantity(s) * price[s] - part for s in p.lots}
+        over = {s: v for s, v in over.items() if v > 0}
+        if (missing := part * len(new) - p.cash) > 1e-6 and over:
+            for s, v in over.items():
+                p.sell(s, min(v, missing * v / sum(over.values())) / price[s], price[s], day)
+        each = min(part, p.cash / len(new))
+        for s in new:
+            p.buy(s, each, price[s], day)
+    years.append(p.close_year(running))
+    p.cash -= years[-1]["tax"]
+    span = max((days[-1] - days[0]).days / 365.25, 1 / 12)
+    return {
+        "value": round(p.cash),
+        "total_pct": round((p.cash / amount - 1) * 100, 1),
+        "yearly_pct": yearly(p.cash / amount, span),
+        "tax": sum(y["tax"] for y in years),
+        "sold_short_pct": round(p.sold_short / p.sold * 100) if p.sold else None,
+        "years": [y for y in years if y["short"] or y["long"] or y["tax"]],
+    }
+
+
+def yearly(growth: float, years: float) -> float:
+    return round((max(growth, 0.0) ** (1 / years) - 1) * 100, 1)
+
+
+def comparison(
+    days: Sequence[date],
+    close: pd.DataFrame,
+    targets: Sequence[Sequence[str]],
+    average: Sequence[float],
+    *,
+    amount: float,
+    cost: float,
+    rules: TaxRules = RULES,
+) -> dict[str, Any]:
+    """The strategy before and after tax, beside the average stock held all the time. `average` has the
+    return of the average stock for each month, in percent."""
+    before = follow_money(days, close, targets, amount=amount, cost=cost, rules=NO_TAX)
+    after = follow_money(days, close, targets, amount=amount, cost=cost, rules=rules)
+    held = amount * (1 - cost)
+    for r in average:
+        held *= 1 + r / 100
+    held *= 1 - cost
+    span = max((days[-1] - days[0]).days / 365.25, 1 / 12)
+    owed = Books(rules).settle(0, gains_of([Lot(days[0], 1.0, amount)], held, days[-1], rules))
+    return {
+        "amount": round(amount),
+        "rules": in_words(rules),
+        "before": {k: before[k] for k in ("value", "yearly_pct")},
+        "after": {k: after[k] for k in ("value", "yearly_pct")},
+        "tax": after["tax"],
+        "sold_short_pct": after["sold_short_pct"],
+        "years": after["years"],
+        "held": {
+            "before": {"value": round(held), "yearly_pct": yearly(held / amount, span)},
+            "after": {"value": round(held - owed), "yearly_pct": yearly((held - owed) / amount, span)},
+        },
+    }
+```
+
+
+A strategy that changes its stocks every month sells almost everything within a year, so it pays 20% of its gains. Someone who holds pays 12.5%, once, and nothing on the first ₹1.25 lakh of each financial year. The part **After tax** shows what that difference costs.
+
+| Point | How it is done |
+|---|---|
+| Money | ₹5 lakh are really followed, with every purchase and its date. Change the amount and press **Calculate again**: with small amounts, the free ₹1.25 lakh weigh more |
+| Which shares are sold | The oldest first, as the law wants it |
+| When tax is paid | In April, out of the same money. What is gone no longer earns anything |
+| Losses | Reduce later gains for eight years. A long-term loss reduces long-term gains only |
+| The end | Everything is sold on the last day, also in the comparison |
+| Rates | Today's, for all years. The question is what the strategy leaves from now on |
+| Comparison | The average stock, bought once and held, like an index fund |
+| Left out | The 4% cess, a surcharge, and dividends. With `cess_pct=4` in `tax.py`, 20% becomes 20.8% |
+
+The rates still apply in the financial year 2026-27 ([Business Standard](https://www.business-standard.com/budget/news/budget-2026-ltcg-tax-rates-unchanged-for-fy27-fm-sitharaman-126020100424_1.html)). If a budget changes them, change `TaxRules` in `tax.py`; nothing else.
+
+### What to watch out for
 
 The largest flaw is **survivorship bias**. The test uses the stocks that are in your list today. Companies that collapsed are missing, so the past looks better than it was. Strategies that buy fallen stocks, such as 1 and 11, are affected most.
 
@@ -193,6 +575,7 @@ The backtest above asks: *does this strategy pick better stocks than the average
 | Average of all stocks, same months | If this is just as high, the whole market rose, not your stock |
 | Luck check | The same pattern of purchases is moved to all other months. This is the share of positions with a difference at least as large. Above 5%: treat it as luck |
 | Return by the rule, return if held | ₹100 that is in the stock only while it matches, and ₹100 that always stays in it |
+| The same after tax | ₹5 lakh in this stock alone, with capital gains tax, sold on the last day |
 | Worst fall | The largest loss from a high point, at month ends. Some rules earn less than holding but spare you the worst fall |
 
 The verdict looks at 3 months only. That was decided before any test ran. Choosing the best of three columns afterwards would find "success" in noise.
@@ -240,7 +623,9 @@ import pandas as pd
 
 from scout.common.contracts import StockTestRequest
 from scout.common.rules import RuleError
+from scout.common.tax import in_words
 from scout.screener.engine import Recipe, select
+from scout.screener.taxed import follow_money
 
 HORIZONS = (1, 3, 6)  # months after the signal
 MAIN = 3  # the verdict looks at this one only: choosing the best of three afterwards would be cheating
@@ -249,7 +634,8 @@ LUCK_PCT = 5.0
 CAVEATS = [
     "Only month ends are looked at. A signal that came and went within a month is not seen.",
     "You choose the stock today, knowing that it survived. Companies that failed are not in your list.",
-    "It assumes trades at the closing price that produced the signal. Dividends and taxes are left out.",
+    "It assumes trades at the closing price that produced the signal. Dividends are left out, and only "
+    "the columns “after tax” include tax.",
     "The more strategies and stocks you try, the more likely it is that one looks good by luck. About one "
     "test in twenty does.",
 ]
@@ -307,6 +693,20 @@ def follow(close: np.ndarray, hit: np.ndarray, cost: float) -> dict[str, Any]:
         "hold_total_pct": round((hold[-1] - 1) * 100, 1),
         "rule_worst_fall_pct": worst_fall(rule),
         "hold_worst_fall_pct": worst_fall(hold),
+    }
+
+
+def after_tax(
+    days: Sequence[date], close: np.ndarray, hit: np.ndarray, amount: float, cost: float
+) -> dict[str, Any]:
+    """The same two ways, with capital gains tax. Each stock is taxed as if it were the only one."""
+    frame = pd.DataFrame({"x": close})
+    both = {
+        "rule": follow_money(days, frame, [["x"] if h else [] for h in hit], amount=amount, cost=cost),
+        "hold": follow_money(days, frame, [["x"]] * len(days), amount=amount, cost=cost),
+    }
+    return {f"{k}_after_tax_pct": v["total_pct"] for k, v in both.items()} | {
+        f"{k}_tax": v["tax"] for k, v in both.items()
     }
 
 
@@ -382,6 +782,13 @@ def stock_test(r: Recipe, frames: list[tuple[date, pd.DataFrame]], req: StockTes
                     hit.loc[span, s].to_numpy(),
                     req.cost_pct_per_trade_side / 100,
                 ),
+                **after_tax(
+                    [d for d, there in zip(days, span, strict=True) if there],
+                    close.loc[span, s].to_numpy(),
+                    hit.loc[span, s].to_numpy(),
+                    req.amount,
+                    req.cost_pct_per_trade_side / 100,
+                ),
             }
         )
         occasions += [
@@ -413,6 +820,8 @@ def stock_test(r: Recipe, frames: list[tuple[date, pd.DataFrame]], req: StockTes
         else [],
         "not_tested": skipped,
         "cost_pct": trade,
+        "amount": req.amount,
+        "tax_rules": in_words(),
         "caveats": CAVEATS,
     }
 
@@ -643,7 +1052,16 @@ async def resolve(req: Selectable) -> Recipe:
         extra, need = [*c.rules, *extra], need or c.need
         if not req.more:
             saved_id, name = p.strategy_id, c.name
-    return Recipe(tuple(parts), tuple(extra), need or 1, saved_id, name)
+    return Recipe(
+        tuple(parts),
+        tuple(extra),
+        need or 1,
+        tuple(req.sectors),
+        tuple(req.sizes),
+        req.per_sector,
+        saved_id,
+        name,
+    )
 
 
 @api.get("/strategies")
@@ -672,6 +1090,16 @@ async def list_strategies() -> list[dict[str, Any]]:
 @api.get("/fields")
 async def fields() -> dict[str, str]:
     return plugins.current.fields | TODAY_FIELDS
+
+
+@api.get("/classes")
+async def classes() -> dict[str, dict[str, int]]:
+    """The sectors and sizes that your stocks have, with the number of stocks in each."""
+    frame, _, _ = await snapshot.get()
+    return {
+        c: {str(k): int(n) for k, n in frame[c].value_counts().sort_index().items() if k}
+        for c in ("sector", "size")
+    }
 
 
 @api.get("/plugins")
@@ -736,6 +1164,11 @@ async def delete_custom(strategy_id: str) -> dict[str, int]:
 
 
 async def testable(req: Selectable) -> Recipe:
+    if req.sizes:
+        raise rules.RuleError(
+            "the size of a company is known for today only. Today's large companies are those that did well, so a "
+            "test on them would be looking into the future. Clear the choice of size for the backtest"
+        )
     recipe = await resolve(req)
     if of_today := sorted(fields_used(recipe) & TODAY_FIELDS.keys()):
         raise rules.RuleError(
@@ -807,7 +1240,7 @@ async def suggestions(req: AdviceRequest) -> dict[str, Any]:
         points = advice.score(p.checks, advice.votes(p.checks, ok)).sort_index()
         wanted = list(points.sort_values(ascending=False, kind="stable").index[: req.limit])
     news = await market.request("GET", "/v1/news", params={"symbol": wanted[:50]}) if wanted else []
-    rows = advice.suggest(p, frame.loc[wanted], holdings, news)
+    rows = advice.suggest(p, frame.loc[wanted], holdings, news, frame["sector"].to_dict())
     return {"as_of": as_of, "stale": stale, "rows": rows, "notes": advice.remarks(rows)}
 
 
@@ -907,6 +1340,188 @@ def test_agrees_with_python(value, op):
 ```
 
 
+**`tests/unit/test_tax.py`**
+
+```python
+"""The tax rules, checked with examples that you can do by hand."""
+
+from collections import deque
+from datetime import date
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from scout.common.tax import (
+    Books,
+    Gains,
+    Lot,
+    TaxRules,
+    add_months,
+    gains_of,
+    in_words,
+    is_long,
+    take,
+    tax_on,
+    tax_year,
+)
+
+
+@pytest.mark.parametrize(
+    ("gains", "tax"),
+    [
+        (Gains(short=100_000), 20_000),
+        (Gains(long=125_000), 0),
+        (Gains(long=300_000), 21_875),  # 12.5% of 1.75 lakh
+        (Gains(short=50_000, long=225_000), 22_500),
+        (Gains(short=-50_000, long=225_000), 6_250),  # the loss reduces the long-term gain first
+        (Gains(short=50_000, long=-80_000), 10_000),  # a long-term loss does not help a short-term gain
+        (Gains(short=-10, long=-10), 0),
+    ],
+)
+def test_one_year_by_hand(gains, tax):
+    assert Books().settle(2026, gains) == pytest.approx(tax)
+
+
+def test_twelve_months_are_still_short():
+    bought = date(2025, 1, 10)
+    assert not is_long(bought, date(2026, 1, 10)) and is_long(bought, date(2026, 1, 11))
+    assert add_months(date(2024, 2, 29), 12) == date(2025, 2, 28) and add_months(
+        date(2025, 12, 31), 2
+    ) == date(2026, 2, 28)
+
+
+def test_the_financial_year_begins_in_april():
+    assert tax_year(date(2027, 3, 31)) == 2026 and tax_year(date(2027, 4, 1)) == 2027
+
+
+def test_losses_wait_for_eight_years():
+    books = Books()
+    assert books.settle(2020, Gains(short=-30_000, long=-20_000)) == 0
+    assert books.settle(2021, Gains(short=10_000)) == 0  # 20,000 of the short-term loss are left
+    assert books.settle(2028, Gains(short=50_000)) == pytest.approx(30_000 * 0.2)
+    assert books.losses == [(2020, True, 20_000)]
+    assert books.settle(2029, Gains(long=200_000)) == pytest.approx(
+        75_000 * 0.125
+    )  # nine years later: too late
+
+
+def test_the_oldest_shares_are_sold_first():
+    lots = deque([Lot(date(2024, 1, 1), 10, 100), Lot(date(2026, 1, 1), 10, 150)])
+    sold = take(lots, 15)
+    assert [(x.quantity, x.price) for x in sold] == [(10, 100), (5, 150)] and lots[0].quantity == 5
+    assert gains_of(sold, 200, date(2026, 6, 1)) == Gains(short=250, long=1000)
+
+
+def test_a_sale_is_taxed_on_top_of_the_year_so_far():
+    assert tax_on(Gains(long=100_000)) == 0
+    assert tax_on(Gains(long=100_000), Gains(long=100_000)) == pytest.approx(75_000 * 0.125)
+    assert tax_on(Gains(short=-10_000), Gains(short=30_000)) == pytest.approx(-2_000)  # it saves tax
+
+
+def test_cess_and_the_words_follow_the_numbers():
+    rules = TaxRules(cess_pct=4)
+    assert Books(rules).settle(0, Gains(short=1000)) == pytest.approx(208)
+    assert "20% on gains" in in_words() and "₹1.25 lakh" in in_words() and "4% cess" in in_words(rules)
+
+
+@given(st.floats(-1e7, 1e7), st.floats(-1e7, 1e7))
+def test_never_negative_and_never_above_the_highest_rate(short, long):
+    tax = Books().settle(0, Gains(short, long))
+    assert 0 <= tax <= max(short, 0) * 0.2 + max(long, 0) * 0.125 + 1e-6
+```
+
+
+**`tests/unit/test_taxed.py`**
+
+```python
+"""Following money through a backtest: small cases by hand, and rules that must always hold."""
+
+from datetime import date
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from scout.screener.stock_test import follow
+from scout.screener.taxed import NO_TAX, comparison, follow_money
+
+
+def ends(n, first=date(2024, 4, 30)):
+    return [d.date() for d in pd.date_range(first, periods=n, freq="ME")]
+
+
+def run(close, targets, *, days=None, amount=100_000, cost=0.0, **kw):
+    f = pd.DataFrame(close)
+    return follow_money(days or ends(len(f)), f, targets, amount=amount, cost=cost, **kw)
+
+
+def test_a_quick_gain_pays_a_fifth():
+    r = run({"A": [100, 150, 150]}, [["A"], [], []])
+    assert (r["value"], r["tax"], r["sold_short_pct"]) == (140_000, 10_000, 100)
+    assert r["years"] == [{"year": "2024-25", "short": 50_000, "long": 0, "tax": 10_000}]
+
+
+def test_a_patient_gain_has_an_allowance():
+    r = run({"A": np.linspace(100, 400, 14)}, [["A"]] * 14)
+    assert r["sold_short_pct"] == 0 and r["tax"] == round((300_000 - 125_000) * 0.125)
+
+
+def test_tax_in_april_comes_out_of_the_same_money():
+    """Bought in January, sold in February with a gain of 100,000. The 20,000 are gone when April comes, so
+    the second doubling starts from 180,000."""
+    days = ends(6, date(2025, 1, 31))
+    r = run(
+        {"A": [100, 200, 200, 200, 200, 200], "B": [50, 50, 50, 50, 100, 100]},
+        [["A"], [], [], ["B"], [], []],
+        days=days,
+    )
+    assert [y["tax"] for y in r["years"]] == [20_000, 36_000] and r["value"] == 324_000
+
+
+def test_a_stock_is_sold_to_pay_if_there_is_no_cash():
+    days = ends(6, date(2025, 1, 31))
+    r = run(
+        {"A": [100, 200, 200, 200, 200, 200], "B": [50.0] * 6},
+        [["A"], ["B"], ["B"], ["B"], ["B"], []],
+        days=days,
+    )
+    assert r["value"] == 180_000 and r["years"][0]["tax"] == 20_000
+
+
+def test_a_newcomer_gets_an_equal_part():
+    r = run({"A": [100, 100, 100], "B": [10, 10, 20]}, [["A"], ["A", "B"], []], rules=NO_TAX)
+    assert r["value"] == 150_000
+
+
+def test_without_tax_it_equals_the_simple_calculation():
+    rng = np.random.default_rng(3)
+    close, hit = 100 * np.exp(np.cumsum(rng.normal(0, 0.08, 60))), rng.random(60) < 0.5
+    money = run({"A": close}, [["A"] if h else [] for h in hit], cost=0.0015, rules=NO_TAX)
+    assert money["total_pct"] == pytest.approx(follow(close, hit, 0.0015)["rule_total_pct"], abs=0.11)
+
+
+def test_a_vanished_stock_is_sold_at_its_last_price():
+    assert run({"A": [100, 120, np.nan]}, [["A"], ["A"], []], rules=NO_TAX)["value"] == 120_000
+
+
+def test_tax_never_helps_and_waiting_helps():
+    rng = np.random.default_rng(1)
+    names = [f"S{i}" for i in range(12)]
+    close = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0.012, 0.06, (72, 12)), axis=0)), columns=names)
+    busy = [list(rng.choice(names, 4, replace=False)) for _ in range(72)]
+    calm = [names[:4]] * 72
+    average = list((close.shift(-1) / close - 1).mean(axis=1).iloc[:-1] * 100)
+    a, b = (comparison(ends(72), close, t, average, amount=500_000, cost=0.0015) for t in (busy, calm))
+    for x in (a, b, {"before": a["held"]["before"], "after": a["held"]["after"]}):
+        assert x["after"]["value"] <= x["before"]["value"]
+    assert a["sold_short_pct"] > 80 and b["sold_short_pct"] == 0
+    assert (
+        a["before"]["value"] - a["after"]["value"] >= a["tax"] * 0.9
+    )  # the money that is gone also earns nothing
+```
+
+
 **`tests/unit/test_backtest.py`**
 
 ```python
@@ -972,6 +1587,17 @@ def test_costs_are_charged_for_replaced_stocks_only():
 
 def test_short_tests_are_not_interpreted():
     assert run(market(10, edge=5))["reading"].startswith("Too few")
+
+
+def test_the_tax_follows_the_picks():
+    """New picks every month, so everything is sold within a year. With an edge there is a gain to tax."""
+    frames = market(60, edge=2.0)
+    recipe = Recipe((Part(LOW_RSI, {}),))
+    r = backtest(recipe, frames, BacktestRequest(strategy_id="custom_x", limit=40, amount=100_000))
+    t = r["after_tax"]
+    assert t["before"]["value"] > t["after"]["value"] > 100_000 and t["tax"] > 0 and t["sold_short_pct"] > 90
+    assert t["amount"] == 100_000 and {"year", "short", "long", "tax"} == set(t["years"][0])
+    assert t["held"]["after"]["value"] <= t["held"]["before"]["value"]
 ```
 
 
@@ -1113,6 +1739,17 @@ def test_costs_and_the_price_line():
         and sum(p["matched"] for p in free["prices"]) == free["stocks"][0]["matches"]
     )
     assert run(market(30), "ONE", "TWO")["prices"] == []
+
+
+def test_tax_is_shown_beside_the_result():
+    r = run(market(60, drift=3), amount=100_000)
+    s = r["stocks"][0]
+    assert (
+        s["hold_after_tax_pct"] < s["hold_total_pct"] and s["rule_after_tax_pct"] <= s["rule_total_pct"] + 0.1
+    )
+    gain = 100_000 * s["hold_total_pct"] / 100
+    assert s["hold_tax"] == pytest.approx((gain - 125_000) * 0.125, rel=0.02)  # one sale, after five years
+    assert "12.5%" in r["tax_rules"] and r["amount"] == 100_000
 ```
 
 

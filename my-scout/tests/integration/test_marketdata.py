@@ -5,7 +5,7 @@ from datetime import date, timedelta
 import psycopg
 import pytest
 
-from scout.common.contracts import CandleBatch, Holding, Instrument
+from scout.common.contracts import CandleBatch, Holding, Instrument, StockClass, Trade
 from scout.common.db import make_pool
 from scout.marketdata import repository as repo
 from scout_sdk import FieldScript
@@ -22,7 +22,7 @@ async def pool(url):
             p, [Instrument(symbol=s, name=s, instrument_token=i) for i, s in enumerate("AB")]
         )
         async with p.connection() as c:
-            await c.execute("truncate candles, features")
+            await c.execute("truncate candles, features, trades")
         yield p
 
 
@@ -92,3 +92,20 @@ async def test_field_scripts_are_stored_and_rebuilt(pool):
     row = (await repo.features_as_of(pool, None))["rows"][0]
     assert row["doubled"] == pytest.approx(row["close"] * 2)
     assert await repo.rebuild(pool, "B", [doubled]) == 0  # no candles, nothing to do
+
+
+async def test_sector_and_size_do_not_overwrite_each_other(pool):
+    await repo.ingest(pool, batch("A", demo_candles(7, END, 400), "replace"))
+    await repo.classify(
+        pool, [StockClass(symbol="A", sector="Power"), StockClass(symbol="UNKNOWN", sector="x1")]
+    )
+    await repo.classify(pool, [StockClass(symbol="A", size="Mid")])
+    row = (await repo.features_as_of(pool, None))["rows"][0]
+    assert (row["sector"], row["size"]) == ("Power", "Mid")
+
+
+async def test_a_trade_is_stored_once(pool):
+    t = Trade(trade_id="1", symbol="SOLD-LONG-AGO", day=END, side="sell", quantity=1, price=5)
+    first = t.model_copy(update={"trade_id": "9", "side": "buy"})
+    assert await repo.put_trades(pool, [t, t, first]) == 2 and await repo.put_trades(pool, [t]) == 0
+    assert [x["side"] for x in await repo.trades(pool)] == ["buy", "sell"]

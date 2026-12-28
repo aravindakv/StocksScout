@@ -18,10 +18,11 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 
 from scout.common.config import CommonSettings
-from scout.common.contracts import AllocationRequest, LineReport, PlanDraft
+from scout.common.contracts import AllocationRequest, LineReport, PlanDraft, TaxRequest
 from scout.common.db import make_pool, ping
 from scout.common.resilience import ResilientClient
 from scout.common.service import create_app, require_internal
+from scout.orders import sale_tax
 from scout.orders.allocation import Candidate, allocate, limit_price, lowest_price, stop_prices
 
 
@@ -92,12 +93,14 @@ async def suggest(req: AllocationRequest) -> dict[str, Any]:
         Candidate(
             p.symbol, rows[p.symbol]["name"], rows[p.symbol]["close"], rows[p.symbol]["tick_size"],
             rows[p.symbol].get("volatility_63d"), rows[p.symbol].get("turnover_cr_20d") or 0.0, p.fit,
-            held.get(p.symbol, 0.0),
+            held.get(p.symbol, 0.0), rows[p.symbol].get("sector", ""), rows[p.symbol].get("size", ""),
         )
         for p in {p.symbol: p for p in req.picks}.values()
     ]  # fmt: skip
     try:
-        lines, notes = allocate(stocks, req.amount, req.method, req.max_share_pct, req.price_buffer_pct)
+        lines, notes = allocate(
+            stocks, req.amount, req.method, req.max_share_pct, req.price_buffer_pct, req.max_sector_pct
+        )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     total = round(sum(x.value for x in lines), 2)
@@ -106,6 +109,21 @@ async def suggest(req: AllocationRequest) -> dict[str, Any]:
         "lines": [asdict(x) for x in lines], "notes": notes,
         "limits": {"order": settings.max_order_inr, "plan": settings.max_plan_inr},
     }  # fmt: skip
+
+
+@api.post("/tax")
+async def tax_of_a_sale(req: TaxRequest) -> dict[str, Any]:
+    """The capital gains tax of a sale that you only consider. Nothing is stored."""
+    _, rows = await prices([x.symbol for x in req.lines])
+    holdings = {h["symbol"]: h for h in await market.request("GET", "/v1/holdings")}
+    for x in req.lines:
+        have = holdings.get(x.symbol, {}).get("quantity", 0)
+        if x.quantity > have:
+            raise HTTPException(422, f"{x.symbol}: you hold {have:g}, not {x.quantity:g}")
+    trades = await market.request("GET", "/v1/trades")
+    wanted = {x.symbol: x.quantity for x in req.lines}
+    price = {s: float(rows[s]["close"]) for s in wanted}
+    return sale_tax.estimate(wanted, price, holdings, trades, datetime.now(IST).date())
 
 
 async def buy_lines(

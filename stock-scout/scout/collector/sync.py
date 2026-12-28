@@ -22,10 +22,11 @@ from zoneinfo import ZoneInfo
 import httpx
 import structlog
 
+from scout.collector import classes
 from scout.collector.kite_cli import Candle, KiteCli, KiteError, LoginRequired
 from scout.common.resilience import CircuitOpenError
 from scout.common.service import configure_logging
-from scout_sdk.sample import demo_holdings, demo_minutes, demo_universe
+from scout_sdk.sample import demo_classes, demo_holdings, demo_minutes, demo_trades, demo_universe
 
 log = structlog.get_logger()
 IST = ZoneInfo("Asia/Kolkata")
@@ -152,6 +153,7 @@ def sync(kite: KiteCli, scout: Scout, universe: pathlib.Path, end: date) -> int:
         if s in listed
     ]
     scout.call("PUT", "/instruments", items)
+    scout.call("PUT", "/classes", classes.known(universe, {str(i["symbol"]) for i in items}))
     scout.call("PUT", "/holdings", kite.holdings())
 
     outcomes: dict[str, int] = {}
@@ -179,6 +181,7 @@ def load_demo(scout: Scout) -> int:
     scout.call(
         "PUT", "/instruments", [{"symbol": s, "name": n, "instrument_token": t} for s, n, t, _ in universe]
     )
+    scout.call("PUT", "/classes", demo_classes(universe))
     for symbol, _, _, candles in universe:
         scout.put_candles(symbol, "replace", candles)
         bars = demo_minutes(candles)
@@ -190,6 +193,7 @@ def load_demo(scout: Scout) -> int:
             complete=True,
         )
     scout.call("PUT", "/holdings", demo_holdings(universe))
+    scout.call("PUT", "/trades", demo_trades(universe))
     log.info("demo_loaded", stocks=len(universe))
     return 0
 

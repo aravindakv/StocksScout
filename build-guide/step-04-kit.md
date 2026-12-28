@@ -246,7 +246,7 @@ Invented stocks, so that you can test at any time without a login:
 ```python
 """Invented stocks for development and tests. None of them exists, and the prices mean nothing."""
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
@@ -316,6 +316,41 @@ def demo_holdings(universe: list[DemoStock]) -> list[dict[str, Any]]:
         }
         for i, (s, _, _, c) in enumerate(universe[:4])
     ]
+
+
+DEMO_SECTORS = (
+    "Financial Services",
+    "Information Technology",
+    "Healthcare",
+    "Power",
+    "Consumer Durables",
+    "Chemicals",
+)
+
+
+def demo_classes(universe: list[DemoStock]) -> list[dict[str, str]]:
+    """Invented sectors and sizes: the first third is large, the next mid, the rest small."""
+    third = max(1, len(universe) // 3)
+    return [
+        {"symbol": s, "sector": DEMO_SECTORS[i % 6], "size": ("Large", "Mid", "Small")[min(i // third, 2)]}
+        for i, (s, _, _, _) in enumerate(universe)
+    ]
+
+
+def demo_trades(universe: list[DemoStock]) -> list[dict[str, Any]]:
+    """Purchases behind the invented holdings, one of each kind: held for more than a year; long-term in
+    about a month; half and half. The fourth holding has none, as if a file were missing."""
+    out = []
+    for h, ages in zip(demo_holdings(universe), ((500,), (335,), (500, 100), ()), strict=False):
+        end = date.fromisoformat(next(c for s, _, _, c in universe if s == h["symbol"])[-1][0])
+        out += [
+            {
+                "trade_id": f"{h['symbol']}-{n}", "symbol": h["symbol"], "day": f"{end - timedelta(days=age)}",
+                "side": "buy", "quantity": h["quantity"] / len(ages), "price": h["average_price"],
+            }
+            for n, age in enumerate(ages)
+        ]  # fmt: skip
+    return out
 
 
 def candle_frame(rows: list[Candle]) -> pd.DataFrame:

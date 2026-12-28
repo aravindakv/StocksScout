@@ -21,6 +21,7 @@ from scout.common.extra_fields import ACCOUNT_FIELDS, TODAY_FIELDS
 from scout_sdk import Params, Strategy
 
 LARGE_SHARE_PCT = 25  # of all holdings in one stock
+LARGE_SECTOR_PCT = 40  # of all holdings in one sector
 # Headlines that a person should read before doing anything. The words only raise a flag. They always
 # count, also if a language model has read the headline and found nothing.
 SERIOUS = re.compile(
@@ -112,12 +113,21 @@ def stop_distance(atr_pct: float) -> float | None:
 
 
 def suggest(
-    p: Policy, f: pd.DataFrame, holdings: list[dict[str, Any]], news: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
+    p: Policy, f: pd.DataFrame, holdings: list[dict[str, Any]], news: list[dict[str, Any]],
+    sectors: dict[Any, str] | None = None,
+) -> list[dict[str, Any]]:  # fmt: skip
+    """`sectors` has the sector of every stock, also of holdings that are not judged this time."""
     v = votes(p.checks, f)
     points = score(p.checks, v)
     held = {h["symbol"]: h for h in holdings}
     all_value = sum(h["quantity"] * h["last_price"] for h in holdings)
+    of = sectors or {}
+    by_sector: dict[str, float] = {}
+    for x in holdings:
+        if name := of.get(x["symbol"]):
+            by_sector[name] = (
+                by_sector.get(name, 0) + x["quantity"] * x["last_price"] / (all_value or 1) * 100
+            )
     out = []
     for symbol in f.index:
         row, vote = f.loc[symbol], v.loc[symbol]
@@ -135,16 +145,20 @@ def suggest(
         private = []  # what only the owner may read, so it is never sent to a language model
         if serious:
             bad.append(f"Read this headline first: {serious[0]}")
-        h, share = held.get(symbol), None
+        share: float | None = None
+        h = held.get(symbol)
         if h and all_value > 0:
             share = h["quantity"] * h["last_price"] / all_value * 100
             if share > LARGE_SHARE_PCT:
                 private.append(f"It makes up {share:.0f}% of your holdings already")
-                bad += private
+        if (part := by_sector.get(of.get(symbol, ""), 0)) > LARGE_SECTOR_PCT:
+            private.append(f"{of[symbol]} makes up {part:.0f}% of your holdings already")
+        bad += private
         used = dict.fromkeys(name for c in p.checks for name in c.fields)
         price = row["live_price"] if pd.notna(row.get("live_price")) else row["close"]
         out.append({
-            "symbol": symbol, "name": str(row["name"]), "price": round(float(price), 2),
+            "symbol": symbol, "name": str(row["name"]), "sector": str(row.get("sector", "")),
+            "size": str(row.get("size", "")), "price": round(float(price), 2),
             "live": bool(pd.notna(row.get("live_price"))),
             "suggestion": label(float(points[symbol]), p, held=h is not None, flagged=bool(serious)),
             "score": round(float(points[symbol])), "for": good, "against": bad,

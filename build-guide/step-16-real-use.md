@@ -20,12 +20,19 @@ Then replace the 27 example stocks in `data/universe.csv` with your own list, an
 **More about it:** `docs/17-suggestions.md`
 
 ```bash
-scripts/live.sh                                            # during market hours
-scripts/import.sh accounts ~/Downloads/my-screen.csv       # exported from Screener.in
-scripts/import.sh news ~/Downloads/Online_announcements.xml
+scripts/live.sh                       # during market hours
+scripts/download.sh sizes             # large, mid, small caps from AMFI; no account needed
+scripts/download.sh news              # NSE's announcements; no account needed
+scripts/download.sh accounts --show INFY    # needs a free key, see below
+scripts/download.sh accounts
+scripts/import.sh trades ~/Downloads/tradebook-*.csv       # from Zerodha Console, for the tax
 ```
 
-**Check:** compare the live price of three stocks with Kite, and their figures with Screener.in. Then open **Suggestions**, press **Check these rules on the past**, and read the first sentence before you trust any label.
+For the accounts, get a free key at <https://indianapi.in> and write it into `.env`: `INDIANAPI_KEY=…`. The free plan has 500 requests a month, one for each stock. **Look at the first `--show` before you load the rest:** this program was written after public descriptions of the answers and has never seen a real one.
+
+If a download is refused, save the file with your browser and import it: `scripts/import.sh news FILE`, `accounts FILE` or `sizes FILE`.
+
+**Check:** compare the live price of three stocks with Kite, and their figures with Screener.in. Under **Holdings**, compare the tax with the tax P&L in Zerodha Console. Then open **Suggestions**, press **Check these rules on the past**, and read the first sentence before you trust any label.
 
 ## Part C: Your Claude subscription (optional)
 

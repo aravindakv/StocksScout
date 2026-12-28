@@ -1,6 +1,6 @@
 # Step 11: Allocations and order plans
 
-**Goal:** divide an amount over stocks, and store plans to buy, sell or set stop-losses. This service cannot order anything: it has no connection to Kite.
+**Goal:** divide an amount over stocks, store plans to buy, sell or set stop-losses, and estimate the tax of a sale. This service cannot order anything: it has no connection to Kite.
 
 **More about it:** `docs/16-orders.md`, section 2
 
@@ -33,6 +33,8 @@ class Candidate:
     turnover_cr: float
     fit: float | None = None
     held_value: float = 0.0
+    sector: str = ""
+    size: str = ""
 
 
 @dataclass
@@ -45,6 +47,8 @@ class Line:
     value: float
     share_pct: float
     note: str
+    sector: str = ""
+    size: str = ""
 
 
 def limit_price(close: float, buffer_pct: float, tick: float) -> Decimal:
@@ -83,40 +87,65 @@ def weights(stocks: list[Candidate], method: str) -> list[float]:
     return [max(s.fit or 0.0, 1.0) for s in stocks]
 
 
-def capped_shares(raw: list[float], cap: float) -> list[float]:
-    """Shares that add up to 1 with none above the cap. What a capped stock gives up goes to the
-    others in proportion. If all are capped, the rest of the money stays unspent."""
+def capped_shares(
+    raw: list[float], cap: float, groups: list[str] | None = None, group_cap: float = 1.0
+) -> list[float]:
+    """Shares that add up to 1, none above the cap, and no group above its own cap. All shares grow
+    together in proportion until a limit is reached, and who has reached one stays where he is. So what
+    a capped stock gives up goes to the others. If all are capped, the rest stays unspent."""
     share, free = [0.0] * len(raw), set(range(len(raw)))
+    names = groups or [""] * len(raw)
+    limited = {g for g in names if g and group_cap < 1}
     while free:
-        left, total = 1 - sum(share), sum(raw[i] for i in free)
-        over = {i for i in free if left * raw[i] / total >= cap - 1e-12}
-        if not over:
-            for i in free:
-                share[i] = left * raw[i] / total
-            break
-        for i in over:
-            share[i] = cap
-        free -= over
+        steps = [(1 - sum(share)) / sum(raw[i] for i in free)]
+        steps += [(cap - share[i]) / raw[i] for i in free]
+        for g in limited:
+            members = [i for i in range(len(raw)) if names[i] == g]
+            if growing := sum(raw[i] for i in members if i in free):
+                steps.append((group_cap - sum(share[i] for i in members)) / growing)
+        step = max(min(steps), 0.0)
+        for i in free:
+            share[i] += step * raw[i]
         if 1 - sum(share) <= 1e-12:
             break
+        full = {
+            g
+            for g in limited
+            if sum(x for x, n in zip(share, names, strict=True) if n == g) >= group_cap - 1e-12
+        }
+        free -= {i for i in free if share[i] >= cap - 1e-12 or names[i] in full}
     return share
 
 
 def allocate(
-    stocks: list[Candidate], amount: float, method: str, max_share_pct: float, buffer_pct: float
+    stocks: list[Candidate],
+    amount: float,
+    method: str,
+    max_share_pct: float,
+    buffer_pct: float,
+    max_sector_pct: float = 100,
 ) -> tuple[list[Line], list[str]]:
-    share = capped_shares(weights(stocks, method), min(1.0, max_share_pct / 100))
+    sectors = [s.sector for s in stocks]
+    share = capped_shares(
+        weights(stocks, method), min(1.0, max_share_pct / 100), sectors, min(1.0, max_sector_pct / 100)
+    )
     price = [float(limit_price(s.close, buffer_pct, s.tick_size)) for s in stocks]
     ceiling = [min(amount * max_share_pct / 100, s.turnover_cr * 1e7 * MAX_SHARE_OF_TURNOVER) for s in stocks]
     target = [min(amount * w, c) for w, c in zip(share, ceiling, strict=True)]
     quantity = [int(t / p + 1e-9) for t, p in zip(target, price, strict=True)]
     # Whole shares leave money over. Spend it one share at a time where the target is missed by most.
     while True:
-        spent = sum(q * p for q, p in zip(quantity, price, strict=True))
+        value = [q * p for q, p in zip(quantity, price, strict=True)]
+        spent = sum(value)
+
+        def fits(i: int, value: list[float] = value) -> bool:
+            sector = sum(v for v, s in zip(value, sectors, strict=True) if s == sectors[i])
+            return not sectors[i] or sector + price[i] <= amount * max_sector_pct / 100
+
         room = [
             i for i in range(len(stocks))
             if spent + price[i] <= amount and (quantity[i] + 1) * price[i] <= ceiling[i]
-            and quantity[i] * price[i] < target[i]
+            and value[i] < target[i] and fits(i)
         ]  # fmt: skip
         if not room:
             break
@@ -130,10 +159,10 @@ def allocate(
             notes.append("limited to 1% of its average daily trading")
         if s.held_value > 0:
             notes.append(f"you hold ₹{s.held_value:,.0f} of it already")
-        value = quantity[i] * price[i]
+        cost = quantity[i] * price[i]
         lines.append(
-            Line(s.symbol, s.name, s.close, price[i], quantity[i], round(value, 2), round(value / amount * 100, 1),
-                 "; ".join(notes))
+            Line(s.symbol, s.name, s.close, price[i], quantity[i], round(cost, 2), round(cost / amount * 100, 1),
+                 "; ".join(notes), s.sector, s.size)
         )  # fmt: skip
     remarks = []
     if len(stocks) * max_share_pct < 100:
@@ -141,9 +170,154 @@ def allocate(
             f"With at most {max_share_pct:g}% per stock, {len(stocks)} stocks can use "
             f"{len(stocks) * max_share_pct:g}% of the amount. The rest stays unspent."
         )
+    used: dict[str, float] = {}
+    for sector, w in zip(sectors, share, strict=True):
+        used[sector] = used.get(sector, 0) + w
+    limit = max_sector_pct / 100
+    full = sorted(name for name, w in used.items() if name and limit < 1 and w >= limit - 1e-9)
+    if full:
+        remarks.append(f"Held back to {max_sector_pct:g}% of the amount for one sector: {', '.join(full)}.")
+    if max_sector_pct < 100 and not all(sectors):
+        remarks.append(
+            "The sector of some stocks is not known, so the limit for one sector does not see them."
+        )
     if len(stocks) < 5:
         remarks.append("With fewer than five stocks, a single bad one weighs heavily.")
     return lines, remarks
+```
+
+
+The tax of a sale depends on when you bought. This file finds that out from your trades, and says so if it cannot:
+
+**`scout/orders/sale_tax.py`**
+
+```python
+"""What tax would a sale cost, and would waiting make it cheaper?
+
+Kite tells the average price of a holding but not when you bought it, and the tax depends on that. The
+dates come from the tradebook that you import. If the shares bought and not yet sold there do not add
+up to what you hold, for example after a split or because a file is missing, the dates are not used and
+the answer names both cases instead of guessing.
+"""
+
+from collections import deque
+from collections.abc import Mapping
+from datetime import date, timedelta
+from typing import Any
+
+from scout.common.tax import (
+    RULES,
+    Gains,
+    Lot,
+    TaxRules,
+    add_months,
+    gains_of,
+    in_words,
+    is_long,
+    take,
+    tax_on,
+    tax_year,
+    year_name,
+)
+
+WORTH_WAITING_DAYS = 90
+SAME_QUANTITY = 1e-6
+SAME_PRICE = 0.01  # the average price in the tradebook and at Kite may differ by 1%
+
+
+def replay(
+    trades: list[dict[str, Any]], today: date, rules: TaxRules = RULES
+) -> tuple[dict[str, deque[Lot]], Gains, set[str]]:
+    """Goes through your trades. Returns the shares that are left, with their dates; the gains of this
+    financial year so far; and the stocks of which more was sold than bought in the files."""
+    lots: dict[str, deque[Lot]] = {}
+    made, unclear = Gains(), set[str]()
+    for t in trades:
+        symbol, day, n, price = t["symbol"], date.fromisoformat(str(t["day"])), t["quantity"], t["price"]
+        mine = lots.setdefault(symbol, deque())
+        if t["side"] == "buy":
+            mine.append(Lot(day, n, price))
+            continue
+        sold = take(mine, n)
+        if sum(x.quantity for x in sold) < n - SAME_QUANTITY:
+            unclear.add(symbol)
+        if tax_year(day) == tax_year(today):
+            made = made.plus(gains_of(sold, price, day, rules))
+    return lots, made, unclear
+
+
+def known(lots: deque[Lot], holding: Mapping[str, Any]) -> bool:
+    n = sum(x.quantity for x in lots)
+    if not n or abs(n - holding["quantity"]) > SAME_QUANTITY:
+        return False
+    paid = sum(x.quantity * x.price for x in lots) / n
+    return abs(paid / holding["average_price"] - 1) <= SAME_PRICE if holding["average_price"] else False
+
+
+def estimate(
+    wanted: Mapping[str, float],
+    price: Mapping[str, float],
+    holdings: Mapping[str, Mapping[str, Any]],
+    trades: list[dict[str, Any]],
+    today: date,
+    rules: TaxRules = RULES,
+) -> dict[str, Any]:
+    lots, made, unclear = replay(trades, today, rules)
+    lines, short_case, long_case = [], Gains(), Gains()
+    for symbol, quantity in wanted.items():
+        h, p = holdings[symbol], price[symbol]
+        mine = lots.get(symbol, deque())
+        if dated := known(mine, h):
+            sold = take(deque(mine), quantity)
+            g = gains_of(sold, p, today, rules)
+            low = high = g
+            still_short = [x for x in sold if not is_long(x.bought, today, rules)]
+        else:
+            gain = (p - h["average_price"]) * quantity
+            high, low, still_short = Gains(short=gain), Gains(long=gain), []
+        short_case, long_case = short_case.plus(high), long_case.plus(low)
+        lines.append(
+            {
+                "symbol": symbol,
+                "quantity": quantity,
+                "gain": round((high.short + high.long), 2),
+                "dates_known": dated,
+                "short_quantity": round(sum(x.quantity for x in still_short), 4) if dated else None,
+                "tax": round(tax_on(high, made, rules)),
+                "tax_if_long": None if dated else round(tax_on(low, made, rules)),
+                "wait": waiting(sold, still_short, p, made, today, rules) if dated else None,
+            }
+        )
+    tax, best = tax_on(short_case, made, rules), tax_on(long_case, made, rules)
+    all_dated = all(x["dates_known"] for x in lines)
+    return {
+        "year": year_name(tax_year(today)),
+        "rules": in_words(rules),
+        "tax": round(tax),
+        "tax_if_long": None if all_dated else round(best),
+        "gain": round(short_case.short + short_case.long, 2),
+        "made_this_year": {"short": round(made.short), "long": round(made.long)},
+        "trades_known": bool(trades),
+        "incomplete": sorted(unclear),
+        "lines": lines,
+    }
+
+
+def waiting(
+    sold: list[Lot], still_short: list[Lot], price: float, made: Gains, today: date, rules: TaxRules
+) -> dict[str, Any] | None:
+    """The day from which the whole sale counts as long-term, if it is near and saves something. In a new
+    financial year the ₹1.25 lakh begin again, so the gains made so far count only within this one."""
+    if not still_short:
+        return None
+    day = max(add_months(x.bought, rules.long_after_months) for x in still_short) + timedelta(days=1)
+    if (day - today).days > WORTH_WAITING_DAYS:
+        return None
+    before = made if tax_year(day) == tax_year(today) else Gains()
+    saves = tax_on(gains_of(sold, price, today, rules), made, rules) - tax_on(
+        gains_of(sold, price, day, rules), before, rules
+    )
+    return {"until": day, "saves": round(saves)} if saves >= 1 else None
 ```
 
 
@@ -170,10 +344,11 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 
 from scout.common.config import CommonSettings
-from scout.common.contracts import AllocationRequest, LineReport, PlanDraft
+from scout.common.contracts import AllocationRequest, LineReport, PlanDraft, TaxRequest
 from scout.common.db import make_pool, ping
 from scout.common.resilience import ResilientClient
 from scout.common.service import create_app, require_internal
+from scout.orders import sale_tax
 from scout.orders.allocation import Candidate, allocate, limit_price, lowest_price, stop_prices
 
 
@@ -244,12 +419,14 @@ async def suggest(req: AllocationRequest) -> dict[str, Any]:
         Candidate(
             p.symbol, rows[p.symbol]["name"], rows[p.symbol]["close"], rows[p.symbol]["tick_size"],
             rows[p.symbol].get("volatility_63d"), rows[p.symbol].get("turnover_cr_20d") or 0.0, p.fit,
-            held.get(p.symbol, 0.0),
+            held.get(p.symbol, 0.0), rows[p.symbol].get("sector", ""), rows[p.symbol].get("size", ""),
         )
         for p in {p.symbol: p for p in req.picks}.values()
     ]  # fmt: skip
     try:
-        lines, notes = allocate(stocks, req.amount, req.method, req.max_share_pct, req.price_buffer_pct)
+        lines, notes = allocate(
+            stocks, req.amount, req.method, req.max_share_pct, req.price_buffer_pct, req.max_sector_pct
+        )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     total = round(sum(x.value for x in lines), 2)
@@ -258,6 +435,21 @@ async def suggest(req: AllocationRequest) -> dict[str, Any]:
         "lines": [asdict(x) for x in lines], "notes": notes,
         "limits": {"order": settings.max_order_inr, "plan": settings.max_plan_inr},
     }  # fmt: skip
+
+
+@api.post("/tax")
+async def tax_of_a_sale(req: TaxRequest) -> dict[str, Any]:
+    """The capital gains tax of a sale that you only consider. Nothing is stored."""
+    _, rows = await prices([x.symbol for x in req.lines])
+    holdings = {h["symbol"]: h for h in await market.request("GET", "/v1/holdings")}
+    for x in req.lines:
+        have = holdings.get(x.symbol, {}).get("quantity", 0)
+        if x.quantity > have:
+            raise HTTPException(422, f"{x.symbol}: you hold {have:g}, not {x.quantity:g}")
+    trades = await market.request("GET", "/v1/trades")
+    wanted = {x.symbol: x.quantity for x in req.lines}
+    price = {s: float(rows[s]["close"]) for s in wanted}
+    return sale_tax.estimate(wanted, price, holdings, trades, datetime.now(IST).date())
 
 
 async def buy_lines(
@@ -415,6 +607,7 @@ app.include_router(api)
 **`tests/unit/test_allocation.py`**
 
 ```python
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -523,6 +716,106 @@ def test_stop_loss_prices_are_valid_and_in_order(price, stop, buffer, tick):
     trigger, limit = stop_prices(price, stop, buffer, tick)
     assert 0 < limit < trigger < price and all(x % Decimal(str(tick)) == 0 for x in (trigger, limit))
     assert float(trigger) == pytest.approx(price * (1 - stop / 100), abs=tick)
+
+
+def test_a_sector_has_its_own_limit():
+    assert capped_shares([1, 1, 1, 1], 1, ["IT", "IT", "IT", "Power"], 0.4) == pytest.approx(
+        [0.4 / 3] * 3 + [0.4]
+    )
+    assert capped_shares([1, 1], 1, ["IT", "IT"], 0.4) == pytest.approx([0.2, 0.2])  # the rest stays unspent
+    assert capped_shares([1, 1], 1, ["", ""], 0.4) == pytest.approx([0.5, 0.5])  # not known, so not limited
+    stocks = [replace(stock(n), sector=s) for n, s in (("A", "IT"), ("B", "IT"), ("C", "Power"), ("D", ""))]
+    lines, notes = allocate(stocks, 100_000, "equal", 50, 0, 30)
+    assert sum(x.value for x in lines[:2]) <= 30_000 and lines[2].value <= 30_000 and lines[3].value > 30_000
+    assert any("Held back to 30%" in n and "IT" in n for n in notes) and any("not known" in n for n in notes)
+
+
+@given(
+    st.lists(st.tuples(st.floats(0.01, 100), st.sampled_from(["", "a", "b", "c"])), min_size=1, max_size=20),
+    st.floats(0.02, 1),
+    st.floats(0.02, 1),
+)
+def test_no_limit_is_ever_broken(rows, cap, group_cap):
+    raw, groups = [r for r, _ in rows], [g for _, g in rows]
+    share = capped_shares(raw, cap, groups, group_cap)
+    assert sum(share) <= 1 + 1e-9 and all(0 <= x <= cap + 1e-9 for x in share)
+    totals = {g: sum(x for x, n in zip(share, groups, strict=True) if n == g) for g in set(groups)}
+    assert all(t <= group_cap + 1e-9 for g, t in totals.items() if g)
+    if sum(share) < 1 - 1e-6:  # money is left only if everybody has reached a limit
+        assert all(
+            x >= cap - 1e-6 or (g and totals[g] >= group_cap - 1e-6)
+            for x, g in zip(share, groups, strict=True)
+        )
+```
+
+
+**`tests/unit/test_sale_tax.py`**
+
+```python
+from datetime import date
+
+from scout.orders.sale_tax import estimate
+
+TODAY = date(2026, 12, 28)
+
+
+def trade(symbol, day, n, price, side="buy"):
+    return {"symbol": symbol, "day": day, "side": side, "quantity": n, "price": price}
+
+
+def ask(trades, *, quantity=10, have=10, average=100, price=200, symbol="A"):
+    holdings = {symbol: {"symbol": symbol, "quantity": have, "average_price": average}}
+    return estimate({symbol: quantity}, {symbol: price}, holdings, trades, TODAY)
+
+
+def test_known_dates_give_one_answer():
+    r = ask([trade("A", "2026-06-01", 10, 100)])
+    assert (r["tax"], r["tax_if_long"], r["lines"][0]["short_quantity"]) == (200, None, 10)
+    assert ask([trade("A", "2024-06-01", 10, 100)])["tax"] == 0  # long-term, and below the allowance
+
+
+def test_without_trades_both_cases_are_named():
+    r = ask([], price=20_000, average=100)
+    assert (r["tax"], r["tax_if_long"], r["trades_known"]) == (
+        39_800,
+        round((199_000 - 125_000) * 0.125),
+        False,
+    )
+
+
+def test_dates_are_not_used_if_the_trades_do_not_add_up():
+    split = [trade("A", "2024-06-01", 5, 200)]  # 5 shares became 10
+    assert not ask(split)["lines"][0]["dates_known"]
+    assert not ask([trade("A", "2024-06-01", 10, 150)])["lines"][0]["dates_known"]  # another average price
+    assert ask([trade("A", "2024-06-01", 10, 100.5)])["lines"][0]["dates_known"]
+
+
+def test_gains_of_this_year_use_up_the_allowance_first():
+    trades = [
+        trade("B", "2024-01-01", 100, 1000),
+        trade("B", "2026-05-01", 100, 2250, "sell"),  # exactly ₹1.25 lakh, long-term
+        trade("A", "2024-06-01", 10, 100),
+    ]
+    r = ask(trades)
+    assert r["made_this_year"] == {"short": 0, "long": 125_000} and r["tax"] == 125  # 12.5% of 1,000
+
+
+def test_waiting_is_suggested_only_if_it_is_near_and_saves():
+    near, far = ask([trade("A", "2026-01-20", 10, 100)]), ask([trade("A", "2026-06-01", 10, 100)])
+    assert near["lines"][0]["wait"] == {"until": date(2027, 1, 21), "saves": 200}
+    assert far["lines"][0]["wait"] is None
+    assert ask([trade("A", "2026-01-20", 10, 100)], price=90)["lines"][0]["wait"] is None  # a loss
+
+
+def test_a_loss_lowers_the_tax():
+    trades = [
+        trade("B", "2026-05-01", 10, 100), trade("B", "2026-06-01", 10, 300, "sell"), trade("A", "2026-06-01", 10, 100),
+    ]  # fmt: skip
+    assert ask(trades, price=50)["tax"] == -100
+
+
+def test_sales_without_a_purchase_are_reported():
+    assert ask([trade("C", "2026-05-01", 5, 100, "sell")])["incomplete"] == ["C"]
 ```
 
 
@@ -543,7 +836,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql://unused")
 
 from fastapi import HTTPException  # noqa: E402
 
-from scout.common.contracts import AllocationRequest, LineReport, PlanDraft  # noqa: E402
+from scout.common.contracts import AllocationRequest, LineReport, PlanDraft, TaxRequest  # noqa: E402
 from scout.common.db import make_pool  # noqa: E402
 from scout.orders import app as orders  # noqa: E402
 
@@ -558,7 +851,10 @@ class Market:
         if path == "/v1/today":
             return {"quotes": self.quotes, "accounts": []}
         if path == "/v1/holdings":
-            return [{"symbol": "AAA", "quantity": 5, "last_price": 100}]
+            return [{"symbol": "AAA", "quantity": 5, "average_price": 60, "last_price": 100}]
+        if path == "/v1/trades":
+            bought = date.today() - timedelta(days=30)
+            return [{"symbol": "AAA", "day": str(bought), "side": "buy", "quantity": 5, "price": 60}]
         row = {"name": "x", "tick_size": 0.05, "volatility_63d": 20.0, "turnover_cr_20d": 500.0}
         return {
             "as_of": self.as_of.isoformat(),
@@ -671,6 +967,14 @@ def test_a_stop_distance_belongs_to_stop_loss_plans_only():
 async def test_a_live_price_replaces_the_last_close(service, monkeypatch):
     monkeypatch.setattr(Market, "quotes", [{"symbol": "AAA", "price": 110.0}])
     assert (await orders.create(draft()))["lines"][0]["limit_price"] == "110.5500"
+
+
+async def test_the_tax_of_a_sale_needs_no_plan(service):
+    r = await orders.tax_of_a_sale(TaxRequest(lines=[{"symbol": "AAA", "quantity": 5}]))
+    assert (r["tax"], r["lines"][0]["dates_known"]) == (40, True)  # 5 × (100 - 60), a fifth of it
+    with pytest.raises(HTTPException) as e:
+        await orders.tax_of_a_sale(TaxRequest(lines=[{"symbol": "AAA", "quantity": 6}]))
+    assert e.value.status_code == 422
 ```
 
 
@@ -678,11 +982,11 @@ async def test_a_live_price_replaces_the_last_close(service, monkeypatch):
 
 ```bash test
 docker compose -f docker-compose.test.yml up -d --wait
-.venv/bin/python -m pytest -q tests/unit/test_allocation.py
+.venv/bin/python -m pytest -q tests/unit/test_allocation.py tests/unit/test_sale_tax.py
 .venv/bin/python -m pytest -q -m integration tests/integration/test_orders.py
 ```
 
-Expected: `16 passed` and then `13 passed`. One test tries hundreds of random cases and checks that the amount is never exceeded.
+Expected: `25 passed` and then `14 passed`. One test tries hundreds of random cases and checks that the amount is never exceeded.
 
 ## Try it alone
 
@@ -705,12 +1009,20 @@ Then a plan for a stop-loss 10% below the price, and one that must fail, because
   '{"owner": "me", "idempotency_key": "try-sell-1", "kind": "sell", "lines": [{"symbol": "DEMO01", "quantity": 11}]}'
 ```
 
+The tax if you sold these invented holdings today. DEMO02 would be cheaper in about a month; for DEMO04 the day of the purchase is missing, so you get two amounts:
+
+```bash
+.venv/bin/python scripts/alone.py call orders POST /v1/tax \
+  '{"lines": [{"symbol": "DEMO02", "quantity": 20}, {"symbol": "DEMO04", "quantity": 40}]}'
+```
+
 **Experiment:** set `max_share_pct` to 10. Most of the money stays unspent, and the notes say why.
 
 ## If it fails
 
 | You see | Do this |
 |---|---|
+| HTTP 422, `you hold 0` | `scripts/alone.py load` also sends the invented holdings |
 | HTTP 409, `no market data yet` | The database has no prices: it was created again or stopped. With market data running, run `scripts/alone.py load` |
 | HTTP 409, `the prices are from …` | The prices are older than four days. Run `scripts/alone.py load` again |
 

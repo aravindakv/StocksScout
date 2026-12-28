@@ -90,8 +90,7 @@ def run(
         try:
             count = prices.one(now())
             rounds += 1
-            if rounds == 1 or rounds % 20 == 0:
-                log.info("live_prices", stocks=count, rounds=rounds)
+            log.info("live_prices", stocks=count, rounds=rounds)
         except LoginRequired:
             raise
         except (KiteError, CircuitOpenError, httpx.HTTPError) as exc:  # the next round may work again

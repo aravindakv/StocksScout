@@ -34,13 +34,15 @@ from scout.common.contracts import PartResult, Rule, ScreenRequest, ScreenResult
 from scout.common.extra_fields import how_to_fill
 from scout_sdk import FIELDS, Params, Strategy
 
+TEXTS = ["name", "sector", "size"]  # everything else is a number
 MIN_HISTORY = 252  # stocks listed for less than a year lack most of the fields
 
 
 def frame_from(rows: list[dict[str, Any]], fields: Iterable[str] = FIELDS) -> pd.DataFrame:
     """One row per stock, one column per field. A field without stored values becomes an empty column."""
     names = list(fields)
-    f = pd.DataFrame(rows, columns=["symbol", "name", *names]).set_index("symbol")
+    f = pd.DataFrame(rows, columns=["symbol", *TEXTS, *names]).set_index("symbol")
+    f[TEXTS] = f[TEXTS].astype(object).where(f[TEXTS].notna(), "")
     f[names] = f[names].apply(pd.to_numeric, errors="coerce")
     return f
 
@@ -59,6 +61,9 @@ class Recipe:
     parts: tuple[Part, ...]
     extra: tuple[Rule, ...] = ()
     need: int = 1  # how many of the parts a stock must match
+    sectors: tuple[str, ...] = ()  # only these; empty for all
+    sizes: tuple[str, ...] = ()
+    per_sector: int | None = None  # the most stocks from one sector
     id: str = ""  # set if the recipe was saved under a name
     name: str = ""
 
@@ -128,7 +133,7 @@ def select(
     if r.need > len(r.parts):
         raise rules.RuleError(f"{r.need} strategies must match, but only {len(r.parts)} are given")
     params = [settings(p.strategy, p.params) for p in r.parts]
-    known, extra = f.columns.drop("name", errors="ignore"), list(r.extra)
+    known, extra = f.columns.drop(TEXTS, errors="ignore"), list(r.extra)
     rules.check(extra, known)
     if rank_by and rank_by not in known:
         raise rules.RuleError(f"unknown field: {rank_by}")
@@ -142,6 +147,13 @@ def select(
     # Liquidity and history come first, so that percentile-based strategies rank eligible stocks only.
     eligible = f[(f["turnover_cr_20d"] >= min_turnover_cr) & (f["history_sessions"] >= MIN_HISTORY)]
     allowed = rules.match_all(extra, eligible)
+    for column, wanted, script in (
+        ("sector", r.sectors, "scripts/sync.sh"), ("size", r.sizes, "scripts/download.sh sizes")
+    ):  # fmt: skip
+        if wanted:
+            if column not in f or not f[column].astype(bool).any():
+                raise rules.RuleError(f"the {column} of your stocks is not known yet: run {script}")
+            allowed &= eligible[column].isin(wanted)
     masks = pd.DataFrame(
         {
             p.strategy.id: p.strategy.screen(eligible, q).fillna(False).astype(bool) & allowed
@@ -169,6 +181,14 @@ def select(
     return Selection(ranked, eligible, masks, params, column, down)
 
 
+def spread_out(ranked: pd.DataFrame, per_sector: int | None) -> pd.DataFrame:
+    """Keeps the best few of each sector. Stocks whose sector is not known are never left out for it."""
+    if per_sector is None or "sector" not in ranked:
+        return ranked
+    place = ranked.groupby("sector").cumcount()
+    return ranked[(place < per_sector) | (ranked["sector"] == "")]
+
+
 def explain(r: Recipe, sel: Selection) -> list[str]:
     """Why a combination finds little: strategies that contradict each other are easy to miss."""
     notes = []
@@ -189,15 +209,21 @@ def run(r: Recipe, f: pd.DataFrame, req: ScreenRequest, *, as_of: date, stale: b
     else:
         shown = list(r.parts[0].strategy.evidence)
     columns = list(dict.fromkeys([*shown, *rules.names_in(list(r.extra)), sel.rank_by, "turnover_cr_20d"]))
+    kept = spread_out(sel.matched, r.per_sector)
+    notes = explain(r, sel) if r.combined else []
+    if left_out := len(sel.matched) - len(kept):
+        notes.append(f"{left_out} more matched, but you asked for at most {r.per_sector} from one sector.")
     rows = [
         ScreenRow(
             rank=i,
             symbol=str(symbol),
             name=str(row["name"]),
+            sector=str(row.get("sector", "")),
+            size=str(row.get("size", "")),
             metrics={c: None if pd.isna(row[c]) else round(float(row[c]), 2) for c in columns},
             matched_by=[p.strategy.id for p in r.parts if sel.masks.at[symbol, p.strategy.id]],
         )
-        for i, (symbol, row) in enumerate(sel.matched.head(req.limit).iterrows(), 1)
+        for i, (symbol, row) in enumerate(kept.head(req.limit).iterrows(), 1)
     ]
     parts = [
         PartResult(
@@ -221,7 +247,7 @@ def run(r: Recipe, f: pd.DataFrame, req: ScreenRequest, *, as_of: date, stale: b
         params={} if r.combined else sel.params[0].model_dump(),
         parts=parts,
         need=r.need,
-        notes=explain(r, sel) if r.combined else [],
+        notes=notes,
         rank_by=sel.rank_by,
         descending=sel.descending,
         universe_size=len(sel.universe),
@@ -886,6 +912,33 @@ def test_impossible_combinations_are_refused():
         combine((A, 1), (A, 1))
     with pytest.raises(RuleError, match="only 2"):
         combine((A, 1), (B, 1), need=3)
+
+
+def classified():
+    f = TODAY.copy()
+    f["sector"] = ["Power" if i % 2 else "IT" for i in range(len(f))]
+    f["size"] = ["Large" if i < 20 else "" for i in range(len(f))]
+    return f
+
+
+def test_sector_size_and_the_most_from_one_sector():
+    f, part = classified(), (Part(ALL["momentum_12_1"], {"top_percent": 50.0}),)
+    everything = select(Recipe(part), f, min_turnover_cr=0).matched
+    power = select(Recipe(part, sectors=("Power",)), f, min_turnover_cr=0).matched
+    large = select(Recipe(part, sizes=("Large",)), f, min_turnover_cr=0).matched
+    # The strategy still ranks all stocks: the choice removes some of its matches, and adds none.
+    assert list(power.index) == [s for s in everything.index if f.at[s, "sector"] == "Power"]
+    assert set(large.index) == {s for s in everything.index if f.at[s, "size"] == "Large"}
+    req = ScreenRequest(strategy_id="x", min_turnover_cr=0, limit=200)
+    r = run(Recipe(part, per_sector=2), f, req, as_of=date(2026, 12, 18))
+    assert sorted(x.sector for x in r.rows) == ["IT", "IT", "Power", "Power"] and r.matched == len(everything)
+    assert "at most 2 from one sector" in r.notes[0] and r.rows[0].symbol == everything.index[0]
+
+
+def test_a_choice_that_cannot_work_is_explained():
+    f = classified().assign(sector="")
+    with pytest.raises(RuleError, match=r"sector of your stocks is not known yet: run scripts/sync\.sh"):
+        select(Recipe((Part(ALL["golden_cross"], {}),), sectors=("IT",)), f, min_turnover_cr=0)
 ```
 
 
@@ -895,7 +948,7 @@ def test_impossible_combinations_are_refused():
 .venv/bin/python -m pytest -q tests/unit/test_strategies.py
 ```
 
-Expected: `41 passed`. These tests expect all 13 strategies.
+Expected: `43 passed`. These tests expect all 13 strategies.
 
 ## Test one strategy alone
 

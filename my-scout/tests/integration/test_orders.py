@@ -12,7 +12,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql://unused")
 
 from fastapi import HTTPException  # noqa: E402
 
-from scout.common.contracts import AllocationRequest, LineReport, PlanDraft  # noqa: E402
+from scout.common.contracts import AllocationRequest, LineReport, PlanDraft, TaxRequest  # noqa: E402
 from scout.common.db import make_pool  # noqa: E402
 from scout.orders import app as orders  # noqa: E402
 
@@ -27,7 +27,10 @@ class Market:
         if path == "/v1/today":
             return {"quotes": self.quotes, "accounts": []}
         if path == "/v1/holdings":
-            return [{"symbol": "AAA", "quantity": 5, "last_price": 100}]
+            return [{"symbol": "AAA", "quantity": 5, "average_price": 60, "last_price": 100}]
+        if path == "/v1/trades":
+            bought = date.today() - timedelta(days=30)
+            return [{"symbol": "AAA", "day": str(bought), "side": "buy", "quantity": 5, "price": 60}]
         row = {"name": "x", "tick_size": 0.05, "volatility_63d": 20.0, "turnover_cr_20d": 500.0}
         return {
             "as_of": self.as_of.isoformat(),
@@ -140,3 +143,11 @@ def test_a_stop_distance_belongs_to_stop_loss_plans_only():
 async def test_a_live_price_replaces_the_last_close(service, monkeypatch):
     monkeypatch.setattr(Market, "quotes", [{"symbol": "AAA", "price": 110.0}])
     assert (await orders.create(draft()))["lines"][0]["limit_price"] == "110.5500"
+
+
+async def test_the_tax_of_a_sale_needs_no_plan(service):
+    r = await orders.tax_of_a_sale(TaxRequest(lines=[{"symbol": "AAA", "quantity": 5}]))
+    assert (r["tax"], r["lines"][0]["dates_known"]) == (40, True)  # 5 × (100 - 60), a fifth of it
+    with pytest.raises(HTTPException) as e:
+        await orders.tax_of_a_sale(TaxRequest(lines=[{"symbol": "AAA", "quantity": 6}]))
+    assert e.value.status_code == 422

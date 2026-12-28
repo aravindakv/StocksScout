@@ -60,3 +60,14 @@ def test_costs_are_charged_for_replaced_stocks_only():
 
 def test_short_tests_are_not_interpreted():
     assert run(market(10, edge=5))["reading"].startswith("Too few")
+
+
+def test_the_tax_follows_the_picks():
+    """New picks every month, so everything is sold within a year. With an edge there is a gain to tax."""
+    frames = market(60, edge=2.0)
+    recipe = Recipe((Part(LOW_RSI, {}),))
+    r = backtest(recipe, frames, BacktestRequest(strategy_id="custom_x", limit=40, amount=100_000))
+    t = r["after_tax"]
+    assert t["before"]["value"] > t["after"]["value"] > 100_000 and t["tax"] > 0 and t["sold_short_pct"] > 90
+    assert t["amount"] == 100_000 and {"year", "short", "long", "tax"} == set(t["years"][0])
+    assert t["held"]["after"]["value"] <= t["held"]["before"]["value"]

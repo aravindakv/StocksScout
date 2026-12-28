@@ -26,7 +26,11 @@ The other official way to get prices is the Kite Connect API, at ₹500 a month 
 
 ### Company accounts
 
-Exporting a whole screen from Screener.in as a CSV was a feature of its paid plan when this was written; see its website for the price. The Excel file of a single company comes from the company's page. The system works without either and then judges prices only.
+Exporting a whole screen from Screener.in as a CSV was a feature of its paid plan when this was written; see its website for the price. The Excel file of a single company comes from the company's page. `scripts/download.sh accounts` uses IndianAPI instead, whose free plan has [500 requests a month](https://tapetide.com/compare/best-api-indian-stock-market-data), one for each stock. The system works without all of them and then judges prices only.
+
+### Tax
+
+The largest cost of a strategy that trades often is capital gains tax: 20% of the gain on shares held up to 12 months. The backtest shows it (guide 07), and Holdings shows it before you sell (guide 16).
 
 ## Your Claude subscription
 
